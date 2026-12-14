@@ -1,0 +1,51 @@
+export { MySqlError, MySqlProtocolError } from './errors.js';
+export { MySqlPreparedStatement, MySqlProtocolClient } from './client.js';
+export { MySqlProtocolPool, MySqlProtocolPoolConnection } from './pool.js';
+export { createMySqlProtocolServer, MySqlProtocolServer } from './server.js';
+export { MySqlLongData } from './types.js';
+export * from './protocol/index.js';
+export * from './replication/index.js';
+export type {
+  MySqlAuthenticationConfig,
+  MySqlAuthenticationFactor,
+  MySqlAuthenticationRequest,
+  MySqlAuthPlugin,
+  MySqlChangeUserOptions,
+  MySqlBinlogDumpRequest,
+  MySqlDescribeInput,
+  MySqlFieldListColumn,
+  MySqlFieldListColumnDefinition,
+  MySqlFieldListRequest,
+  MySqlFieldValue,
+  MySqlLocalInfileHandler,
+  MySqlLocalInfileChunkHandler,
+  MySqlLocalInfileSource,
+  MySqlLongDataChunk,
+  MySqlLongDataSource,
+  MySqlLongDataType,
+  MySqlParameter,
+  MySqlParameterValue,
+  MySqlPreparedStatementStreamOptions,
+  MySqlProtocolClientOptions,
+  MySqlProtocolCompression,
+  MySqlProtocolPoolOptions,
+  MySqlProtocolServerOptions,
+  MySqlProtocolSslMode,
+  MySqlQueryExecution,
+  MySqlQueryInput,
+  MySqlQueryAttribute,
+  MySqlQueryAttributeValue,
+  MySqlQueryAttributes,
+  MySqlQueryOptions,
+  MySqlQueryResult,
+  MySqlQueryResultSet,
+  MySqlQueryRow,
+  MySqlQueryRows,
+  MySqlQueryStreamRow,
+  MySqlQueryStreamOptions,
+  MySqlQuerySummary,
+  MySqlResultColumn,
+  MySqlResultColumnDefinition,
+  MySqlSessionContext,
+  MySqlStatementDescription,
+} from './types.js';
