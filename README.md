@@ -15,6 +15,7 @@ npm install mysql-protocol
 ## Connect and run a query
 
 ```ts
+import { readFileSync } from 'node:fs';
 import { MySqlProtocolClient } from 'mysql-protocol';
 
 const client = await MySqlProtocolClient.connect({
@@ -22,7 +23,7 @@ const client = await MySqlProtocolClient.connect({
   user: 'app',
   password: 'secret',
   database: 'app',
-  ssl: true,
+  ssl: { ca: readFileSync('./mysql-ca.pem') },
 });
 
 try {

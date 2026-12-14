@@ -60,12 +60,14 @@ on its type, it can include query text, table and column metadata, row-image
 bytes, GTID information, transaction IDs, or heartbeat coordinates. A row event
 can include the table map needed to interpret its columns.
 
-Format description events configure checksum validation and event header
-parsing. Set `verifyChecksums: true` to validate checksums. Transaction payload
-events expose their compression type, compressed and uncompressed sizes, and
-decoded embedded events. Their limits default to 64 MiB per payload and
-100,000 events; set `maxTransactionPayloadBytes` and
-`maxTransactionPayloadEvents` to choose other limits.
+The client announces checksum support before requesting events. Format
+description events configure checksum validation and event header parsing.
+Checksum validation defaults to `true`; pass `verifyChecksums: false` when
+validation is managed elsewhere. Transaction payload events expose their
+compression type, compressed and uncompressed sizes, and decoded embedded
+events. Their limits default to 64 MiB per payload and 100,000 events; set
+`maxTransactionPayloadBytes` and `maxTransactionPayloadEvents` to choose other
+limits.
 
 `stream.fileName` reports the current known binlog file. Rotate and heartbeat
 events update the known filename and position.

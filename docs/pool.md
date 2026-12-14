@@ -68,9 +68,9 @@ Set `database` in the pool options to reuse connections across leases. When no
 database is configured, the pool opens a fresh connection for each lease so
 each operation starts with the server's default database.
 
-Close prepared statements before releasing their lease. An open prepared
-statement belongs to its leased connection. If a lease changes user, the pool
-restores its configured identity before making that connection available again.
+Prepared statement handles belong to their lease and are invalidated when the
+lease is released. If a lease changes user, the pool restores its configured
+identity before making that connection available again.
 
 `end()` cancels connection attempts that are still in progress and closes all
 pool connections. It is safe to call `end()` more than once.

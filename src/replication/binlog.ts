@@ -1,4 +1,4 @@
-import { constants as zlibConstants, zstdDecompressSync } from 'node:zlib';
+import { constants as zlibConstants, crc32 as zlibCrc32, zstdDecompressSync } from 'node:zlib';
 import { BufferReader } from '../protocol/codec.js';
 import { decodeMySqlBinlogQuery } from '../protocol/charset.js';
 import { MySqlProtocolError } from '../errors.js';
@@ -318,8 +318,9 @@ export class MySqlBinlogDecoder {
         return Object.freeze({ ...base, rows });
       }
       case MySqlBinlogEventType.Gtid:
-      case MySqlBinlogEventType.AnonymousGtid:
         return Object.freeze({ ...base, gtid: decodeGtid(payload) });
+      case MySqlBinlogEventType.AnonymousGtid:
+        return Object.freeze({ ...base, gtid: decodeGtid(payload, true) });
       case MySqlBinlogEventType.GtidTagged:
         return Object.freeze({ ...base, gtid: decodeTaggedGtid(payload) });
       case MySqlBinlogEventType.PreviousGtids:
@@ -738,6 +739,9 @@ function readQueryCharacterSets(statusVariables: Buffer): {
         break;
       case 12: {
         const databaseCount = reader.readUInt8();
+        if (databaseCount > 16) {
+          return { characterSet, databaseCharacterSet };
+        }
         for (let index = 0; index < databaseCount; index += 1) {
           reader.readNullTerminatedBytes();
         }
@@ -763,7 +767,7 @@ function readQueryCharacterSets(statusVariables: Buffer): {
         break;
       case 19:
       case 20:
-        reader.readBytes(2);
+        reader.readBytes(1);
         break;
       case 21:
         reader.readBytes(1);
@@ -789,12 +793,12 @@ function decodeBinlogText(bytes: Buffer, characterSet: number, field: string): s
   }
 }
 
-function decodeGtid(payload: Buffer): MySqlBinlogGtidEvent {
+function decodeGtid(payload: Buffer, anonymous = false): MySqlBinlogGtidEvent {
   const reader = new BufferReader(payload);
   const flags = reader.readUInt8();
   const sid = bytesToUuid(reader.readBytes(16));
   const gno = reader.readBigUInt64LE();
-  if (gno === 0n || gno > maximumGno) {
+  if ((!anonymous && gno === 0n) || gno > maximumGno) {
     throw new MySqlProtocolError('GTID event contains an out-of-range sequence number');
   }
   return Object.freeze({ flags, sid, gno, data: Buffer.from(reader.readRemaining()) });
@@ -1080,12 +1084,5 @@ function getEventTypeName(type: number): string {
 }
 
 function crc32(bytes: Buffer): number {
-  let crc = 0xffff_ffff;
-  for (const byte of bytes) {
-    crc ^= byte;
-    for (let bit = 0; bit < 8; bit += 1) {
-      crc = (crc >>> 1) ^ ((crc & 1) === 0 ? 0 : 0xedb8_8320);
-    }
-  }
-  return (crc ^ 0xffff_ffff) >>> 0;
+  return zlibCrc32(bytes);
 }

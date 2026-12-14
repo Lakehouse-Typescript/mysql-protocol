@@ -1263,10 +1263,10 @@ export class MySqlConnection {
           continue;
         }
         const resultsetHeader = new BufferWriter();
+        resultsetHeader.writeLengthEncodedInteger(columns.length);
         if (hasCapability(this.clientCapabilities, MySqlCapability.OptionalResultsetMetadata)) {
           resultsetHeader.writeUInt8(metadataAvailable ? MySqlResultsetMetadata.Full : MySqlResultsetMetadata.None);
         }
-        resultsetHeader.writeLengthEncodedInteger(columns.length);
         await this.channel.writePacket(resultsetHeader.toBuffer());
         if (metadataAvailable) {
           for (const column of columns) {

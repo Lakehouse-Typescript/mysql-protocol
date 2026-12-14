@@ -114,7 +114,6 @@ export class MySqlProtocolClient {
   private connected = false;
   private destroyed = false;
   private closing = false;
-  private tlsHandshakeFailed = false;
   private queryQueue: Promise<void> = Promise.resolve();
   private closePromise: Promise<void> | undefined;
   private binlogReplication: MySqlBinlogReplicationStream | undefined;
@@ -149,7 +148,6 @@ export class MySqlProtocolClient {
     const socket = createConnection(getConnectionOptions(options));
     socket.setNoDelay(true);
     const timeoutMs = options.connectionTimeoutMs ?? 10_000;
-    const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : undefined;
     let timeout: NodeJS.Timeout | undefined;
     if (timeoutMs > 0) {
       timeout = setTimeout(() => socket.destroy(new Error('MySQL connection timed out')), timeoutMs);
@@ -168,17 +166,6 @@ export class MySqlProtocolClient {
       return client;
     } catch (cause) {
       socket.destroy();
-      if (options.ssl === 'prefer' && client?.tlsHandshakeFailed) {
-        const remainingTimeoutMs = deadline === undefined ? 0 : deadline - Date.now();
-        if (deadline !== undefined && remainingTimeoutMs <= 0) {
-          throw cause;
-        }
-        return MySqlProtocolClient.connect({
-          ...options,
-          ssl: false,
-          ...(deadline === undefined ? {} : { connectionTimeoutMs: remainingTimeoutMs }),
-        });
-      }
       throw cause;
     } finally {
       if (timeout !== undefined) {
@@ -625,6 +612,11 @@ export class MySqlProtocolClient {
   async startBinlogReplication(options: MySqlBinlogReplicationOptions): Promise<MySqlBinlogReplicationStream> {
     return this.enqueue(async () => {
       this.assertCommandReady();
+      const isMariaDb = /mariadb/i.test(this.serverHandshake?.serverVersion ?? '');
+      const checksumSetup = isMariaDb
+        ? 'SET @master_binlog_checksum = @@global.binlog_checksum'
+        : "SET @source_binlog_checksum = 'ALL'";
+      await this.queryTextOnQueue(checksumSetup);
       this.channel.resetSequenceId();
       let commandOptions = options;
       const maximumGtidTagLength = getSupportedGtidTagLength(this.serverVersion);
@@ -1119,7 +1111,6 @@ export class MySqlProtocolClient {
     const servername = tlsSettings.servername ?? (host !== undefined && isIP(host) === 0 ? host : undefined);
     const tlsOptions: ConnectionOptions = {
       ...tlsSettings,
-      ...(sslMode === true || sslMode === 'prefer' ? { rejectUnauthorized: false } : {}),
       socket: this.socket,
       ...(host === undefined ? {} : { host }),
       ...(servername === undefined ? {} : { servername }),
@@ -1129,7 +1120,6 @@ export class MySqlProtocolClient {
       await once(tlsSocket, 'secureConnect');
     } catch (cause) {
       tlsSocket.destroy();
-      this.tlsHandshakeFailed = true;
       throw new MySqlError('TLS handshake with MySQL server failed', { code: 2026, sqlState: 'HY000', fatal: true, cause });
     }
     this.stream = tlsSocket;
@@ -1405,13 +1395,13 @@ export class MySqlProtocolClient {
       throw new MySqlProtocolError('Server requested LOCAL INFILE although the capability was not negotiated');
     }
     const columnCountReader = new BufferReader(first);
-    const metadataAvailable = hasCapability(this.capabilities, MySqlCapability.OptionalResultsetMetadata)
-      ? readMetadataFollows(columnCountReader)
-      : true;
     const columnCount = columnCountReader.readLengthEncodedNumber(0xffff);
     if (columnCount === null || columnCount === 0) {
       throw new MySqlProtocolError('Result set has an invalid column count');
     }
+    const metadataAvailable = hasCapability(this.capabilities, MySqlCapability.OptionalResultsetMetadata)
+      ? readMetadataFollows(columnCountReader)
+      : true;
     columnCountReader.assertDone();
     if (binary && !metadataAvailable && fallbackColumns?.length !== columnCount) {
       throw new MySqlProtocolError('Prepared result set omitted column metadata and no matching prepared metadata is available');
@@ -1477,13 +1467,13 @@ export class MySqlProtocolClient {
       throw new MySqlProtocolError('Server requested LOCAL INFILE although the capability was not negotiated');
     }
     const countReader = new BufferReader(first);
-    const metadataAvailable = hasCapability(this.capabilities, MySqlCapability.OptionalResultsetMetadata)
-      ? readMetadataFollows(countReader)
-      : true;
     const columnCount = countReader.readLengthEncodedNumber(0xffff);
     if (columnCount === null || columnCount === 0) {
       throw new MySqlProtocolError('Result set has an invalid column count');
     }
+    const metadataAvailable = hasCapability(this.capabilities, MySqlCapability.OptionalResultsetMetadata)
+      ? readMetadataFollows(countReader)
+      : true;
     countReader.assertDone();
     if (binary && !metadataAvailable && fallbackColumns?.length !== columnCount) {
       throw new MySqlProtocolError('Prepared result set omitted column metadata and no matching prepared metadata is available');
@@ -2107,14 +2097,11 @@ function isOptionalMetadataResultsetHeader(payload: Buffer, capabilities: number
   if (!hasCapability(capabilities, MySqlCapability.OptionalResultsetMetadata) || payload.length < 2) {
     return false;
   }
-  if (payload[0] !== MySqlResultsetMetadata.Full && payload[0] !== MySqlResultsetMetadata.None) {
-    return false;
-  }
   try {
     const reader = new BufferReader(payload);
-    readMetadataFollows(reader);
     const columnCount = reader.readLengthEncodedNumber(0xffff);
     if (columnCount === null || columnCount === 0) return false;
+    readMetadataFollows(reader);
     reader.assertDone();
     return true;
   } catch {

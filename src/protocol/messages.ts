@@ -258,9 +258,7 @@ export function decodeHandshake(payload: Buffer): ServerHandshake {
   const upperCapabilities = reader.readUInt16LE();
   const capabilities = (lowerCapabilities | (upperCapabilities << 16)) >>> 0;
   const authPluginDataLength = reader.readUInt8();
-  if (reader.readBytes(10).some((byte) => byte !== 0)) {
-    throw new MySqlProtocolError('MySQL handshake reserved bytes are not zero');
-  }
+  reader.readBytes(10);
 
   let seedSecondPart: Buffer = Buffer.alloc(0);
   if (hasCapability(capabilities, MySqlCapability.SecureConnection)) {

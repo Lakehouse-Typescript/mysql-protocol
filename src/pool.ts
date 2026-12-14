@@ -153,12 +153,7 @@ export class MySqlProtocolPoolConnection {
       throw new Error('Cannot release a pooled MySQL connection while an operation is active');
     }
     const connected = this.client.isConnected;
-    if (connected && this.openStatements.size !== 0) {
-      throw new Error('Close prepared statements before releasing a pooled MySQL connection');
-    }
-    if (!connected) {
-      this.invalidateStatements();
-    }
+    this.invalidateStatements();
     this.released = true;
     this.releaseClient(!connected, this.identityChanged);
   }

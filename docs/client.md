@@ -7,6 +7,7 @@ commands.
 ## Connect
 
 ```ts
+import { readFileSync } from 'node:fs';
 import { MySqlProtocolClient } from 'mysql-protocol';
 
 const client = await MySqlProtocolClient.connect({
@@ -15,11 +16,13 @@ const client = await MySqlProtocolClient.connect({
   user: 'app',
   password: process.env.MYSQL_PASSWORD,
   database: 'app',
-  ssl: true,
+  ssl: { ca: readFileSync('./mysql-ca.pem') },
 });
 ```
 
-Use `socketPath` to connect through a Unix socket. Set `connectionTimeoutMs`
+The CA file establishes the server's identity. Use `ssl: true` when the
+certificate chains to a CA already trusted by Node.js. Use `socketPath` to
+connect through a Unix socket. Set `connectionTimeoutMs`
 to configure the connection timeout, or pass an `AbortSignal` as `signal` to
 cancel connection setup. `client.close()` closes the connection; use
 `client.destroy(error)` to immediately discard it after an application error.
@@ -138,11 +141,13 @@ passwords.
 
 ## TLS, authentication, and compression
 
-- `ssl: true` requires TLS. Pass Node.js TLS options through `ssl` to configure
-  certificate verification and trusted certificate authorities.
+- `ssl: true` requires TLS and verifies the server certificate against Node.js's
+  trusted certificates. Pass TLS options such as `ca` through `ssl` when the
+  server uses a private certificate authority.
 - `ssl: 'prefer'` tries TLS over TCP and opens a fresh plaintext connection if
-  the TLS handshake is not available. A socket connection uses `socketPath`
-  directly.
+  the server does not advertise TLS. A socket connection uses `socketPath`
+  directly. For deliberately unverified TLS, pass
+  `ssl: { rejectUnauthorized: false }` explicitly.
 - Authentication supports `mysql_native_password`, `caching_sha2_password`,
   and `sha256_password`. For `sha256_password` over unencrypted TCP, configure
   `serverPublicKey` or enable `allowPublicKeyRetrieval`.
