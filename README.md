@@ -4,6 +4,9 @@
 for Node.js. Use it to connect to MySQL-compatible servers, build a protocol
 server around your own query engine, or consume binary logs.
 
+[Quick start](#connect-and-run-a-query) · [Guides](#guides) · [Development](#development) · [License](LICENSE)
+
+
 Requires Node.js 22.15 or newer.
 
 ## Install
@@ -50,6 +53,8 @@ returned as strings so their full values remain exact.
 - [Binary log replication](docs/replication.md)
 - [Protocol, wire, and authentication utilities](docs/protocol.md)
 
+See [CHANGELOG.md](CHANGELOG.md) for version-by-version updates.
+
 ## Package entry points
 
 ```ts
@@ -70,8 +75,31 @@ features by area.
 npm ci
 npm run build
 npm run typecheck
+npm test
 npm pack --dry-run
 ```
+
+The test suite also supports an optional MySQL or MariaDB instance. Choose a
+database where the test user can create temporary tables, then run
+
+```sh
+MYSQL_PROTOCOL_TEST_HOST=127.0.0.1 \
+MYSQL_PROTOCOL_TEST_PORT=3306 \
+MYSQL_PROTOCOL_TEST_DATABASE=protocol_test \
+MYSQL_PROTOCOL_TEST_USER=app \
+MYSQL_PROTOCOL_TEST_PASSWORD="$MYSQL_PASSWORD" npm test
+```
+
+Set `MYSQL_PROTOCOL_TEST_SOCKET` to use a Unix socket. The interoperability
+tests use session-local temporary tables. Set `MYSQL_PROTOCOL_TEST_SSL=1`
+to require verified TLS. For an isolated test instance that uses RSA password
+exchange, `MYSQL_PROTOCOL_TEST_ALLOW_PUBLIC_KEY_RETRIEVAL=1` enables key
+retrieval explicitly.
+
+For an isolated server with row-based binary logging and replication
+permissions, set `MYSQL_PROTOCOL_TEST_REPLICATION=1` to exercise binlog
+decoding. This test creates and drops a uniquely named table in the selected
+database.
 
 The package source is in [`src/`](src/). Public types are emitted alongside
 the JavaScript build in `dist/`.
