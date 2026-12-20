@@ -871,23 +871,24 @@ function readBinaryValue(
     throw new MySqlProtocolError('Binary result row has no column metadata');
   }
   const unsigned = (column.flags & MySqlColumnFlag.Unsigned) !== 0;
+  const numeric = (value: string): string => formatZeroFill(value, column);
   switch (column.type) {
     case MySqlColumnType.Tiny:
-      return unsigned ? String(reader.readUInt8()) : String(reader.readInt8());
+      return numeric(unsigned ? String(reader.readUInt8()) : String(reader.readInt8()));
     case MySqlColumnType.Short:
-      return unsigned ? String(reader.readUInt16LE()) : String(reader.readInt16LE());
+      return numeric(unsigned ? String(reader.readUInt16LE()) : String(reader.readInt16LE()));
     case MySqlColumnType.Year:
-      return String(reader.readUInt16LE());
+      return String(reader.readUInt16LE()).padStart(4, '0');
     case MySqlColumnType.Long:
-      return unsigned ? String(reader.readUInt32LE()) : String(reader.readInt32LE());
+      return numeric(unsigned ? String(reader.readUInt32LE()) : String(reader.readInt32LE()));
     case MySqlColumnType.Int24:
-      return String(readInt24(reader, unsigned));
+      return numeric(String(readInt24(reader, unsigned)));
     case MySqlColumnType.LongLong:
-      return String(unsigned ? reader.readBigUInt64LE() : reader.readBigInt64LE());
+      return numeric(String(unsigned ? reader.readBigUInt64LE() : reader.readBigInt64LE()));
     case MySqlColumnType.Float:
-      return String(reader.readFloatLE());
+      return numeric(formatBinaryFloat(reader.readFloatLE(), column.decimals, true));
     case MySqlColumnType.Double:
-      return String(reader.readDoubleLE());
+      return numeric(formatBinaryFloat(reader.readDoubleLE(), column.decimals, false));
     case MySqlColumnType.Null:
       throw new MySqlProtocolError('NULL binary column was not marked in the null bitmap');
     case MySqlColumnType.Date:
@@ -895,12 +896,12 @@ function readBinaryValue(
       return readBinaryDate(reader);
     case MySqlColumnType.Time:
     case MySqlColumnType.Time2:
-      return readBinaryTime(reader);
+      return readBinaryTime(reader, column.decimals);
     case MySqlColumnType.Timestamp:
     case MySqlColumnType.Timestamp2:
     case MySqlColumnType.DateTime:
     case MySqlColumnType.DateTime2:
-      return readBinaryDateTime(reader, column.type === MySqlColumnType.Timestamp || column.type === MySqlColumnType.Timestamp2);
+      return readBinaryDateTime(reader, column.type === MySqlColumnType.Timestamp || column.type === MySqlColumnType.Timestamp2, column.decimals);
     default: {
       const value = reader.readLengthEncodedBytes(maximumFieldBytes);
       if (value === null) {
@@ -915,6 +916,41 @@ function readBinaryValue(
       return decodeMySqlString(value, valueCharacterSet);
     }
   }
+}
+
+function formatZeroFill(value: string, column: MySqlResultColumn): string {
+  if ((column.flags & MySqlColumnFlag.ZeroFill) === 0) return value;
+  if (column.columnLength > 255) {
+    throw new MySqlProtocolError('Numeric zero-fill width exceeds the MySQL column limit');
+  }
+  if (value.startsWith('-')) return `-${value.slice(1).padStart(Math.max(0, column.columnLength - 1), '0')}`;
+  return value.padStart(column.columnLength, '0');
+}
+
+function formatBinaryFloat(value: number, decimals: number, singlePrecision: boolean): string {
+  if (!Number.isFinite(value)) return String(value);
+  if (decimals <= 30) {
+    if (Math.abs(value) >= 1e16) {
+      const [mantissa = '', exponentText = '0'] = Math.abs(value).toExponential().split('e');
+      const integer = mantissa.replace('.', '').padEnd(Number(exponentText) + 1, '0');
+      return `${value < 0 ? '-' : ''}${integer}${decimals === 0 ? '' : `.${'0'.repeat(decimals)}`}`;
+    }
+    return value.toFixed(decimals);
+  }
+
+  const rounded = singlePrecision ? Number(value.toPrecision(6)) : value;
+  if (rounded === 0) return '0';
+  const sign = rounded < 0 ? '-' : '';
+  const [mantissa = '', exponentText = '0'] = Math.abs(rounded).toExponential().split('e');
+  const exponent = Number(exponentText);
+  const digits = mantissa.replace('.', '');
+  if (exponent < -15 || (exponent >= 15 && digits.length <= exponent + 1)) {
+    return `${sign}${mantissa}e${exponent}`;
+  }
+  const point = exponent + 1;
+  if (point <= 0) return `${sign}0.${'0'.repeat(-point)}${digits}`;
+  if (point >= digits.length) return `${sign}${digits.padEnd(point, '0')}`;
+  return `${sign}${digits.slice(0, point)}.${digits.slice(point)}`;
 }
 
 function readBinaryDate(reader: BufferReader): string {
@@ -934,10 +970,10 @@ function readBinaryDate(reader: BufferReader): string {
   return `${String(year).padStart(4, '0')}-${pad2(month)}-${pad2(day)}`;
 }
 
-function readBinaryDateTime(reader: BufferReader, strictTimestamp: boolean): string {
+function readBinaryDateTime(reader: BufferReader, strictTimestamp: boolean, decimals?: number): string {
   const length = reader.readUInt8();
   if (length === 0) {
-    return '0000-00-00 00:00:00';
+    return `0000-00-00 00:00:00${formatTemporalFraction(0, decimals)}`;
   }
   if (length !== 4 && length !== 7 && length !== 11) {
     throw new MySqlProtocolError('Binary DATETIME value has an invalid length');
@@ -964,13 +1000,13 @@ function readBinaryDateTime(reader: BufferReader, strictTimestamp: boolean): str
   }
   const date = `${String(year).padStart(4, '0')}-${pad2(month)}-${pad2(day)}`;
   const time = `${pad2(hour)}:${pad2(minute)}:${pad2(second)}`;
-  return microsecond === 0 ? `${date} ${time}` : `${date} ${time}.${String(microsecond).padStart(6, '0')}`;
+  return `${date} ${time}${formatTemporalFraction(microsecond, decimals)}`;
 }
 
-function readBinaryTime(reader: BufferReader): string {
+function readBinaryTime(reader: BufferReader, decimals?: number): string {
   const length = reader.readUInt8();
   if (length === 0) {
-    return '00:00:00';
+    return `00:00:00${formatTemporalFraction(0, decimals)}`;
   }
   if (length !== 8 && length !== 12) {
     throw new MySqlProtocolError('Binary TIME value has an invalid length');
@@ -988,7 +1024,14 @@ function readBinaryTime(reader: BufferReader): string {
   const negative = negativeFlag === 1;
   const hours = totalHours;
   const value = `${String(hours).padStart(2, '0')}:${pad2(minutes)}:${pad2(seconds)}`;
-  return `${negative ? '-' : ''}${value}${microseconds === 0 ? '' : `.${String(microseconds).padStart(6, '0')}`}`;
+  return `${negative ? '-' : ''}${value}${formatTemporalFraction(microseconds, decimals)}`;
+}
+
+function formatTemporalFraction(microseconds: number, decimals?: number): string {
+  const digits = decimals !== undefined && decimals <= 6 ? decimals : microseconds === 0 ? 0 : 6;
+  if (digits === 0) return microseconds === 0 ? '' : `.${String(microseconds).padStart(6, '0')}`;
+  const fraction = String(microseconds).padStart(6, '0');
+  return `.${fraction.slice(0, digits)}${/[1-9]/.test(fraction.slice(digits)) ? fraction.slice(digits) : ''}`;
 }
 
 function isBinaryType(type: MySqlColumnType): boolean {

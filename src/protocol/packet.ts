@@ -64,7 +64,7 @@ export class PacketChannel {
   private currentSequenceId = 0;
   private currentCompressedSequenceId = 0;
   private compression: CompressionSettings | undefined;
-  private readonly decompressedChunks: Buffer[] = [];
+  private readonly decompressedChunks: { readonly payload: Buffer; readonly sequenceId: number }[] = [];
   private decompressedChunkOffset = 0;
   private decompressedBufferedBytes = 0;
   private readTail: Promise<void> = Promise.resolve();
@@ -175,10 +175,20 @@ export class PacketChannel {
     const chunks: Buffer[] = [];
     let totalLength = 0;
     for (;;) {
+      let compressedFrameSequence: number | undefined;
+      if (this.compression !== undefined) {
+        while (this.decompressedBufferedBytes < MYSQL_PACKET_HEADER_LENGTH) {
+          await this.readCompressedFrame();
+        }
+        if (this.decompressedChunkOffset === 0) {
+          compressedFrameSequence = this.decompressedChunks[0]?.sequenceId;
+        }
+      }
       const header = await this.readPacketBytes(MYSQL_PACKET_HEADER_LENGTH);
       const payloadLength = header.readUIntLE(0, 3);
       const sequenceId = header.readUInt8(3);
-      if (this.validateSequenceIds && sequenceId !== this.currentSequenceId) {
+      // MySQL synchronizes the inner sequence to the compressed sequence on flush.
+      if (this.validateSequenceIds && sequenceId !== this.currentSequenceId && sequenceId !== compressedFrameSequence) {
         throw new MySqlProtocolError(`Unexpected packet sequence ID ${sequenceId}; expected ${this.currentSequenceId}`);
       }
       this.currentSequenceId = (sequenceId + 1) & 0xff;
@@ -346,7 +356,7 @@ export class PacketChannel {
       throw new MySqlProtocolError('Buffered input limit exceeded after decompression');
     }
     if (payload.length > 0) {
-      this.decompressedChunks.push(payload);
+      this.decompressedChunks.push({ payload, sequenceId });
       this.decompressedBufferedBytes += payload.length;
     }
   }
@@ -362,13 +372,13 @@ export class PacketChannel {
       if (chunk === undefined) {
         throw new MySqlProtocolError('Compressed packet buffer ended unexpectedly');
       }
-      const available = chunk.length - this.decompressedChunkOffset;
+      const available = chunk.payload.length - this.decompressedChunkOffset;
       const copied = Math.min(available, length - targetOffset);
-      chunk.copy(result, targetOffset, this.decompressedChunkOffset, this.decompressedChunkOffset + copied);
+      chunk.payload.copy(result, targetOffset, this.decompressedChunkOffset, this.decompressedChunkOffset + copied);
       targetOffset += copied;
       this.decompressedChunkOffset += copied;
       this.decompressedBufferedBytes -= copied;
-      if (this.decompressedChunkOffset === chunk.length) {
+      if (this.decompressedChunkOffset === chunk.payload.length) {
         this.decompressedChunks.shift();
         this.decompressedChunkOffset = 0;
       }
