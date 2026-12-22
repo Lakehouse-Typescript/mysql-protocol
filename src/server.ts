@@ -110,6 +110,7 @@ export class MySqlProtocolServer {
       socket.destroy();
       return;
     }
+    socket.setNoDelay(true);
     this.sockets.add(socket);
     socket.once('close', () => this.sockets.delete(socket));
     const connection = new MySqlConnection(socket, this.options, {

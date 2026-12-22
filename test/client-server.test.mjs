@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { Socket } from 'node:net';
 import { test } from 'node:test';
 import {
   MySqlColumnType,
@@ -6,6 +7,34 @@ import {
   MySqlProtocolClient,
   createMySqlProtocolServer,
 } from '../dist/index.js';
+
+test('disables Nagle on accepted connections', async (t) => {
+  const original = Socket.prototype.setNoDelay;
+  const calls = [];
+  const spy = t.mock.method(Socket.prototype, 'setNoDelay', function (enabled) {
+    calls.push({ port: this.localPort, enabled });
+    return original.call(this, enabled);
+  });
+  const server = createMySqlProtocolServer({
+    host: '127.0.0.1', port: 0, authentication: { mode: 'trust' },
+    execute: () => ({ columns: [{ name: 'value', type: MySqlColumnType.VarString }], rows: [['ok']] }),
+  });
+  const address = await server.listen();
+  assert.ok(address !== null && typeof address !== 'string');
+  try {
+    const client = await MySqlProtocolClient.connect({ host: '127.0.0.1', port: address.port, user: 'test' });
+    try {
+      const [result] = await client.query('SELECT 1');
+      assert.deepEqual(result.rows, [['ok']]);
+      assert.ok(calls.some(({ port, enabled }) => port === address.port && enabled === true));
+    } finally {
+      await client.close();
+    }
+  } finally {
+    await server.close();
+    spy.mock.restore();
+  }
+});
 
 test('compressed client and server exchange multiple results and prepared values', async () => {
   const calls = [];
