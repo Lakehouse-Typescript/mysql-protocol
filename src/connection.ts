@@ -5,7 +5,7 @@ import { debuglog } from 'node:util';
 import { MySqlError, MySqlProtocolError } from './errors.js';
 import { decryptCachingSha2PasswordBytes, decryptSha256PasswordBytes, verifyAuthenticationResponse } from './auth.js';
 import { BufferReader, BufferWriter } from './protocol/codec.js';
-import { PacketChannel } from './protocol/packet.js';
+import { MYSQL_MAX_PACKET_PAYLOAD, PacketChannel } from './protocol/packet.js';
 import { parseSetNamesCharacterSets } from './protocol/set-names.js';
 import {
   ColumnDefinitionOptions,
@@ -248,7 +248,9 @@ export class MySqlConnection {
       throw decodeErrorPacket(responsePacket, this.characterSet, this.clientCapabilities);
     }
     const response = decodeHandshakeResponse(responsePacket);
-    if (response.maxPacketSize > 0) {
+    // Some clients advertise the maximum wire frame size here and support
+    // larger logical messages split across multiple frames.
+    if (response.maxPacketSize > 0 && response.maxPacketSize !== MYSQL_MAX_PACKET_PAYLOAD) {
       this.channel.setMaxWriteMessageBytes(response.maxPacketSize);
     }
     if (hasCapability(response.capabilities, MySqlCapability.Ssl) !== this.tlsEstablished) {
