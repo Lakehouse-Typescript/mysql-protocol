@@ -1,8 +1,11 @@
 export { MySqlError, MySqlProtocolError } from './errors.js';
+export type { MySqlErrorCode, MySqlErrorOptions } from './errors.js';
 export { MySqlPreparedStatement, MySqlProtocolClient } from './client.js';
 export { MySqlProtocolPool, MySqlProtocolPoolConnection } from './pool.js';
 export { createMySqlProtocolServer, MySqlProtocolServer } from './server.js';
 export { MySqlLongData } from './types.js';
+export { decodeRows } from './values.js';
+export type { MySqlRow, MySqlValueDecoder, MySqlValueDecoders } from './values.js';
 export * from './protocol/index.js';
 export * from './replication/index.js';
 export type {
@@ -12,6 +15,7 @@ export type {
   MySqlAuthPlugin,
   MySqlChangeUserOptions,
   MySqlBinlogDumpRequest,
+  MySqlCallOptions,
   MySqlDescribeInput,
   MySqlFieldListColumn,
   MySqlFieldListColumnDefinition,

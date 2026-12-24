@@ -150,10 +150,10 @@ export interface MySqlBinlogEvent {
 }
 
 export interface MySqlBinlogDecoderOptions {
-  readonly verifyChecksums?: boolean;
-  readonly initialFileName?: string;
-  readonly maxTransactionPayloadBytes?: number;
-  readonly maxTransactionPayloadEvents?: number;
+  readonly verifyChecksums?: boolean | undefined;
+  readonly initialFileName?: string | undefined;
+  readonly maxTransactionPayloadBytes?: number | undefined;
+  readonly maxTransactionPayloadEvents?: number | undefined;
 }
 
 const BINLOG_MINIMAL_HEADER_LENGTH = 19;

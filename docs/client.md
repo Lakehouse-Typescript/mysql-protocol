@@ -27,10 +27,53 @@ to configure the connection timeout, or pass an `AbortSignal` as `signal` to
 cancel connection setup. `client.close()` closes the connection; use
 `client.destroy(error)` to immediately discard it after an application error.
 
+## Read rows as objects
+
+`queryRows()` runs SQL and returns the rows of its first result set as objects.
+Describe a row with a type parameter:
+
+```ts
+const users = await client.queryRows<{ id: number; name: string | null }>(
+  'SELECT id, name FROM users WHERE id = ?',
+  [42],
+);
+
+console.log(users[0]?.name);
+```
+
+Values are converted by column type:
+
+| MySQL type | JavaScript value |
+| --- | --- |
+| `TINYINT`, `SMALLINT`, `MEDIUMINT`, `INT`, `YEAR`, `FLOAT`, `DOUBLE` | `number` |
+| `BIGINT`, `COUNT(*)` | `bigint` |
+| `JSON` | parsed value |
+| `BINARY`, `VARBINARY`, `BLOB`, `BIT` | `Buffer` |
+| `DECIMAL`, `DATE`, `DATETIME`, `TIMESTAMP`, `TIME`, and all others | `string` |
+
+`DECIMAL` stays text to keep every digit, and dates because MySQL sends no time
+zone. Set `decoders` when connecting to change a type:
+
+```ts
+import { MySqlColumnType, MySqlProtocolClient } from 'mysql-protocol';
+
+const client = await MySqlProtocolClient.connect({
+  user: 'app',
+  decoders: {
+    [MySqlColumnType.NewDecimal]: Number,
+    [MySqlColumnType.Tiny]: (text, column) => column.columnLength === 1 ? text === '1' : Number(text),
+  },
+});
+```
+
+Prepared statements have `executeRows()`. Two columns with the same name are an
+error; rename one with `AS`.
+
 ## Run queries
 
-`query()` returns an array because one command can produce several result sets.
-Pass values as the second argument to use a prepared statement:
+`query()` returns an array because one command can produce several result sets,
+with rows as text by position. Pass values as the second argument to use a
+prepared statement:
 
 ```ts
 const results = await client.query(
@@ -43,7 +86,8 @@ for (const result of results) {
 }
 ```
 
-Integer values are returned as strings to preserve their exact values. Binary
+Values are text, so every digit is kept. `decodeRows(result)` turns the rows of
+one result into objects. Binary
 columns such as `BINARY`, `VARBINARY`, and binary `BLOB` return `Buffer` values.
 Text columns with a `_bin` collation remain text. Set
 `decodeValuesAs: 'buffer'` to receive other result fields as buffers.
@@ -66,6 +110,66 @@ await client.query('SELECT ?', {
 Attributes can also be an array of `{ name, value }` entries. The server must
 negotiate query attributes for them to be sent.
 
+A query with parameters leaves its prepared statement on the server, so that the
+next one with the same SQL needs one round trip less. `statementCacheSize` sets
+how many each connection keeps, 32 by default, and `0` turns this off. The client
+prepares again after `SET`, `USE`, `selectDatabase()`, and `resetConnection()`,
+because a statement keeps the settings it was prepared with.
+
+Integers between 2^53 and 2^64 must be `bigint` or text, because a `number` cannot
+hold them exactly. Larger numbers are sent as `DOUBLE`.
+
+## Handle errors
+
+Failed calls reject with a `MySqlError`. `code` is MySQL's name for the error,
+`errno` its number, `sqlState` the SQLSTATE, and `fatal` tells whether the
+connection is lost:
+
+```ts
+import { MySqlError } from 'mysql-protocol';
+
+try {
+  await client.query('INSERT INTO users (email) VALUES (?)', ['ada@example.com']);
+} catch (error) {
+  if (!(error instanceof MySqlError) || error.code !== 'ER_DUP_ENTRY') throw error;
+  console.log('This address is already registered');
+}
+```
+
+An error without a common name has a `code` such as `ERRNO_1836`.
+
+A connection that breaks fails its running calls with `CR_SERVER_LOST`, and later
+ones with `CR_SERVER_GONE_ERROR`. A value whose bytes are not valid text in the
+character set of its column fails only its own query, with
+`ER_CANNOT_CONVERT_STRING`; read such a column with `decodeValuesAs: 'buffer'`.
+
+## Set message limits
+
+`maxMessageBytes` limits what the client sends and accepts, and defaults to 64 MiB.
+A larger statement fails with `ER_NET_PACKET_TOO_LARGE` before anything is sent.
+`maxPacketBytes` sets a lower limit for what the server sends, such as one row.
+
+## Cancel a query
+
+Pass `signal` in the options of any query or prepared-statement call:
+
+```ts
+const events = await client.queryRows('SELECT * FROM events WHERE day = ?', {
+  parameters: ['2030-05-01'],
+  signal: AbortSignal.timeout(5_000),
+});
+```
+
+When the signal aborts, the call rejects with the signal's reason, and the client
+sends `KILL QUERY` over a second connection. The connection stays open and can
+run the next query. If the second connection fails, the client closes the first
+one instead. A call that is still waiting for earlier work is never sent.
+`connect()`, `prepare()`, `pool.connect()`, and `startBinlogReplication()` accept
+a signal too.
+
+Clients, pools, leased connections, prepared statements, servers, and binlog
+streams support `await using`, which closes them at the end of the block.
+
 ## Prepared statements
 
 Use `prepare()` when a statement is reused or needs cursor-based streaming:
@@ -83,7 +187,8 @@ try {
 }
 ```
 
-`executeStream(onRow, options)` streams rows through a read-only cursor.
+`executeStream(options)` reads rows as an async iterable through a read-only
+cursor, and `executeStream(onRow, options)` passes them to a callback.
 `options.fetchSize` sets the row batch size and defaults to `128`.
 `statement.reset()` closes an open cursor and clears staged long parameter data
 while keeping the statement ready for reuse.
@@ -103,8 +208,26 @@ binary.
 
 ## Stream query rows
 
-`queryStream(sql, onRow, options)` calls `onRow` for each row and returns a
-summary for each result set when the query finishes:
+Loop over `queryStream()` to process rows as they arrive. It takes the same
+parameters and options as `queryRows()`, reads ahead by a small number of rows,
+and then waits for your loop:
+
+```ts
+for await (const event of client.queryStream<{ id: number; payload: string }>(
+  'SELECT id, payload FROM events WHERE day = ?',
+  ['2030-05-01'],
+)) {
+  console.log(event.id, event.payload);
+}
+```
+
+Leaving the loop early stops the query on the server and keeps the connection.
+The connection is busy until the loop ends, so run other queries inside the loop
+on another connection. A pool does this for you.
+
+Pass a callback instead when you need every result set, the text by position, or
+the affected-row counts. `queryStream(sql, onRow, options)` calls `onRow` for each
+row and returns a summary for each result set when the query finishes:
 
 ```ts
 const summaries = await client.queryStream(
@@ -118,7 +241,7 @@ const summaries = await client.queryStream(
 Each callback value includes the result-set index, column metadata, the row,
 and `metadataAvailable`. Use a separate connection for database work started
 inside the callback; the active connection is reading the current result.
-Streaming supports query attributes through the `options` argument.
+`options` takes `parameters`, `attributes`, and `signal`, like `query()`.
 
 ## Character sets and session controls
 
@@ -126,12 +249,21 @@ Streaming supports query attributes through the `options` argument.
 defaults to `45` (`utf8mb4_general_ci`). UTF-8 collations and MySQL `latin1`
 (Windows-1252) collations are supported, including MariaDB UCA 14.0
 `utf8mb3` and `utf8mb4` collations. Query text, prepared values, metadata, and
-result text use the active connection encoding. JSON results use UTF-8.
+result text use the active connection encoding. MySQL replaces characters that this
+encoding lacks with `?`, also in JSON, so prefer the default.
+
+`ascii` is supported as well. Text in a column of another character set, which
+only arrives when `character_set_results` is `NULL`, is returned as a `Buffer`.
 
 Call `setCharacterSet(collationId)` to change the session encoding.
 Successful `SET NAMES` and `SET CHARACTER SET` queries also update it, including
-when sent through streaming or prepared statements. `resetConnection()` restores
-the configured `characterSet`.
+when sent through streaming or prepared statements. MySQL reports other changes,
+such as `SET character_set_results`, and the client follows them.
+`resetConnection()` restores the configured `characterSet`.
+
+`client.database` is the current default database, also after `USE`. It is
+`undefined` when a server does not report what `USE` selected, for example with
+`session_track_schema = OFF`. `selectDatabase()` always works.
 
 Other session methods include `selectDatabase()`, `changeUser()`,
 `setMultiStatements()`, `ping()`, `statistics()`, `debug()`, and `listFields()`.

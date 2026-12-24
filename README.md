@@ -6,7 +6,6 @@ server around your own query engine, or consume binary logs.
 
 [Quick start](#connect-and-run-a-query) · [Guides](#guides) · [Development](#development) · [License](LICENSE)
 
-
 Requires Node.js 22.15 or newer.
 
 ## Install
@@ -30,11 +29,11 @@ const client = await MySqlProtocolClient.connect({
 });
 
 try {
-  const [result] = await client.query(
+  const users = await client.queryRows<{ id: number; name: string }>(
     'SELECT id, name FROM users WHERE id = ?',
     [42],
   );
-  console.log(result?.rows);
+  console.log(users[0]?.name);
 } finally {
   await client.close();
 }
@@ -42,8 +41,9 @@ try {
 
 The client supports text and prepared queries, row streaming, connection pools,
 TLS, compression, and the `mysql_native_password`, `caching_sha2_password`,
-and `sha256_password` authentication plugins. Numeric integer values are
-returned as strings so their full values remain exact.
+and `sha256_password` authentication plugins. `queryRows()` returns objects
+with numbers, `bigint` values, and parsed JSON; `query()` returns every result
+set of a command with exact text values by position.
 
 ## Guides
 
@@ -80,7 +80,7 @@ npm pack --dry-run
 ```
 
 The test suite also supports an optional MySQL or MariaDB instance. Choose a
-database where the test user can create temporary tables, then run
+database where the test user can create and drop tables, then run
 
 ```sh
 MYSQL_PROTOCOL_TEST_HOST=127.0.0.1 \
@@ -91,15 +91,14 @@ MYSQL_PROTOCOL_TEST_PASSWORD="$MYSQL_PASSWORD" npm test
 ```
 
 Set `MYSQL_PROTOCOL_TEST_SOCKET` to use a Unix socket. The interoperability
-tests use session-local temporary tables. Set `MYSQL_PROTOCOL_TEST_SSL=1`
+tests drop the uniquely named tables they create. Set `MYSQL_PROTOCOL_TEST_SSL=1`
 to require verified TLS. For an isolated test instance that uses RSA password
 exchange, `MYSQL_PROTOCOL_TEST_ALLOW_PUBLIC_KEY_RETRIEVAL=1` enables key
 retrieval explicitly.
 
 For an isolated server with row-based binary logging and replication
 permissions, set `MYSQL_PROTOCOL_TEST_REPLICATION=1` to exercise binlog
-decoding. This test creates and drops a uniquely named table in the selected
-database.
+decoding.
 
 The package source is in [`src/`](src/). Public types are emitted alongside
 the JavaScript build in `dist/`.

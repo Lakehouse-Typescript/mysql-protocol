@@ -7,12 +7,16 @@ import {
   zstdDecompressSync,
 } from 'node:zlib';
 import { MySqlProtocolError } from '../errors.js';
-import { SocketReader } from './socket-reader.js';
+import { ByteQueue } from './byte-queue.js';
+import { connectionClosedError, SocketReader } from './socket-reader.js';
 
 export const MYSQL_MAX_PACKET_PAYLOAD = 0xff_ffff;
 export const MYSQL_PACKET_HEADER_LENGTH = 4;
 export const MYSQL_COMPRESSED_PACKET_HEADER_LENGTH = 7;
 export const MYSQL_SOCKET_READ_AHEAD_HEADROOM_BYTES = 64 * 1024;
+
+/** Queued packets are sent together once they fill this many bytes. */
+const writeBatchBytes = 64 * 1024;
 
 export function getDefaultMaximumBufferedBytes(
   maxMessageBytes: number,
@@ -56,7 +60,7 @@ export class PacketChannel {
   private stream: Duplex;
   private reader: SocketReader;
   private readonly maxMessageBytes: number;
-  private readonly maxReadMessageBytes: number;
+  private maxReadMessageBytes: number;
   private maxWriteMessageBytes: number;
   private maxBufferedBytes: number;
   private readonly hasExplicitMaxBufferedBytes: boolean;
@@ -64,15 +68,19 @@ export class PacketChannel {
   private currentSequenceId = 0;
   private currentCompressedSequenceId = 0;
   private compression: CompressionSettings | undefined;
-  private readonly decompressedChunks: { readonly payload: Buffer; readonly sequenceId: number }[] = [];
-  private decompressedChunkOffset = 0;
-  private decompressedBufferedBytes = 0;
+  private readonly decompressed = new ByteQueue();
+  /** Total bytes ever added to `decompressed`, to locate the frame starts below. */
+  private decompressedBytes = 0;
+  private readonly decompressedFrames: { readonly start: number; readonly sequenceId: number }[] = [];
   private readTail: Promise<void> = Promise.resolve();
   private readFailure: Error | undefined;
   private writeTail: Promise<void> = Promise.resolve();
   private writeFailure: Error | undefined;
   private pendingReads = 0;
   private pendingWrites = 0;
+  private batch: Buffer = Buffer.alloc(0);
+  private batchLength = 0;
+  private batchFlushScheduled = false;
 
   constructor(stream: Duplex, options: PacketChannelOptions = {}) {
     this.maxMessageBytes = options.maxMessageBytes ?? 64 * 1024 * 1024;
@@ -109,11 +117,11 @@ export class PacketChannel {
   }
 
   get bufferedBytes(): number {
-    return this.reader.bufferedLength + this.decompressedBufferedBytes;
+    return this.reader.bufferedLength + this.decompressed.length;
   }
 
   resetSequenceId(): void {
-    if (this.pendingReads > 0 || this.pendingWrites > 0) {
+    if (this.pendingReads > 0 || this.hasPendingWrites) {
       throw new MySqlProtocolError('Cannot reset the packet sequence while reads or writes are pending');
     }
     this.currentSequenceId = 0;
@@ -121,7 +129,7 @@ export class PacketChannel {
   }
 
   enableCompression(algorithm: CompressionAlgorithm, zstdLevel = 3): void {
-    if (this.pendingReads > 0 || this.pendingWrites > 0) {
+    if (this.pendingReads > 0 || this.hasPendingWrites) {
       throw new MySqlProtocolError('Cannot enable compression while reads or writes are pending');
     }
     if (this.compression !== undefined) {
@@ -146,6 +154,32 @@ export class PacketChannel {
     }
   }
 
+  private get hasPendingWrites(): boolean {
+    return this.pendingWrites > 0 || this.batchLength > 0;
+  }
+
+  /**
+   * Returns the next packet if all of it has arrived, without waiting. Otherwise returns `undefined`, and `readPacket()` waits
+   * for it. The packet shares memory with its neighbours, so copy a small part that is kept for long.
+   */
+  tryReadPacket(): Buffer | undefined {
+    if (this.pendingReads > 0 || this.readFailure !== undefined) return undefined;
+    const source = this.compression === undefined ? this.reader.buffered : this.decompressed;
+    if (source.length < MYSQL_PACKET_HEADER_LENGTH) return undefined;
+    const header = source.peekUInt32LE();
+    const payloadLength = header & 0xff_ffff;
+    const sequenceId = header >>> 24;
+    // readPacket() handles everything out of the ordinary, and reports what is invalid.
+    if (payloadLength === MYSQL_MAX_PACKET_PAYLOAD || payloadLength > this.maxReadMessageBytes ||
+      source.length < MYSQL_PACKET_HEADER_LENGTH + payloadLength ||
+      (this.validateSequenceIds && sequenceId !== this.currentSequenceId)) {
+      return undefined;
+    }
+    this.currentSequenceId = (sequenceId + 1) & 0xff;
+    source.skip(MYSQL_PACKET_HEADER_LENGTH);
+    return source.take(payloadLength);
+  }
+
   readPacket(): Promise<Buffer> {
     this.pendingReads += 1;
     const read = this.readTail.then(async () => {
@@ -156,7 +190,9 @@ export class PacketChannel {
         return await this.readPacketNow();
       } catch (cause) {
         this.readFailure = cause instanceof Error ? cause : new Error(String(cause));
-        this.stream.destroy();
+        // After a message that is too large, the owner can still tell the other side why the connection ends.
+        const isTooLarge = cause instanceof MySqlProtocolError && cause.code === 'ER_NET_PACKET_TOO_LARGE';
+        if (!isTooLarge) this.stream.destroy();
         throw this.readFailure;
       }
     });
@@ -177,12 +213,10 @@ export class PacketChannel {
     for (;;) {
       let compressedFrameSequence: number | undefined;
       if (this.compression !== undefined) {
-        while (this.decompressedBufferedBytes < MYSQL_PACKET_HEADER_LENGTH) {
+        while (this.decompressed.length < MYSQL_PACKET_HEADER_LENGTH) {
           await this.readCompressedFrame();
         }
-        if (this.decompressedChunkOffset === 0) {
-          compressedFrameSequence = this.decompressedChunks[0]?.sequenceId;
-        }
+        compressedFrameSequence = this.takeFrameStart();
       }
       const header = await this.readPacketBytes(MYSQL_PACKET_HEADER_LENGTH);
       const payloadLength = header.readUIntLE(0, 3);
@@ -194,76 +228,147 @@ export class PacketChannel {
       this.currentSequenceId = (sequenceId + 1) & 0xff;
       totalLength += payloadLength;
       if (!Number.isSafeInteger(totalLength) || totalLength > this.maxReadMessageBytes) {
-        throw new MySqlProtocolError('Logical packet exceeds maxReadMessageBytes');
+        throw new MySqlProtocolError(`Received a message larger than the limit of ${this.maxReadMessageBytes} bytes`, { code: 'ER_NET_PACKET_TOO_LARGE' });
       }
-      chunks.push(await this.readPacketBytes(payloadLength));
+      const chunk = await this.readPacketBytes(payloadLength);
       if (payloadLength < MYSQL_MAX_PACKET_PAYLOAD) {
-        return Buffer.concat(chunks, totalLength);
+        return chunks.length === 0 ? chunk : Buffer.concat([...chunks, chunk], totalLength);
       }
+      chunks.push(chunk);
     }
   }
 
-  writePacket(payloadInput: Uint8Array): Promise<void> {
-    if (payloadInput.byteLength > this.maxWriteMessageBytes) {
+  /** Sends one packet, after those already queued. Resolves when the operating system has taken it. */
+  writePacket(payload: Uint8Array): Promise<void> {
+    if (payload.byteLength > this.maxWriteMessageBytes) {
       return Promise.reject(new MySqlProtocolError('Logical packet exceeds maxWriteMessageBytes'));
     }
-    const payload = Buffer.from(payloadInput);
+    if (this.batchLength > 0) void this.flushPackets();
+    return this.enqueueWrite(this.encodeFrames(payload));
+  }
 
-    this.pendingWrites += 1;
-    const write = this.writeTail.then(async () => {
-      if (this.writeFailure !== undefined) {
-        throw this.writeFailure;
-      }
-      try {
-        await this.writePacketNow(payload);
-      } catch (cause) {
-        this.writeFailure = cause instanceof Error ? cause : new Error(String(cause));
-        this.stream.destroy();
-        throw this.writeFailure;
-      }
+  /**
+   * Adds a packet to the next write, which saves a system call for each small packet. Queued packets leave at the latest when
+   * the event loop turns. Returns a promise when enough data is on its way that the caller should wait before adding more.
+   */
+  queuePacket(payload: Uint8Array): Promise<void> | undefined {
+    const frameLength = MYSQL_PACKET_HEADER_LENGTH + payload.byteLength;
+    if (payload.byteLength > this.maxWriteMessageBytes || frameLength > writeBatchBytes) {
+      return this.writePacket(payload);
+    }
+    const sent = this.batchLength + frameLength > writeBatchBytes ? this.flushPackets() : undefined;
+    if (this.batchLength + frameLength > this.batch.length) {
+      const needed = (this.batchLength + frameLength) * 2;
+      const grown = Buffer.allocUnsafeSlow(sent === undefined ? Math.min(Math.max(1024, needed), writeBatchBytes) : writeBatchBytes);
+      this.batch.copy(grown, 0, 0, this.batchLength);
+      this.batch = grown;
+    }
+    this.writeFrameHeader(this.batch, this.batchLength, payload.byteLength);
+    this.batch.set(payload, this.batchLength + MYSQL_PACKET_HEADER_LENGTH);
+    this.batchLength += frameLength;
+    if (!this.batchFlushScheduled) {
+      this.batchFlushScheduled = true;
+      setImmediate(() => {
+        this.batchFlushScheduled = false;
+        if (this.batchLength > 0) void this.flushPackets();
+      });
+    }
+    return sent;
+  }
+
+  /**
+   * Whether two commands may be sent before the first response arrives. Compressed packets are numbered across a whole exchange,
+   * so there each command has to wait for the previous response.
+   */
+  get canPipeline(): boolean {
+    return this.compression === undefined;
+  }
+
+  /** Sends several commands at once. Call `expectResponse()` before reading the response to each of them. */
+  writeCommands(commands: readonly Uint8Array[]): Promise<void> {
+    this.resetSequenceId();
+    const frames = commands.map((command) => {
+      this.currentSequenceId = 0;
+      return this.encodeFrames(command);
     });
-    this.writeTail = write.then(
-      () => {
-        this.pendingWrites -= 1;
-      },
-      () => {
-        this.pendingWrites -= 1;
-      },
-    );
+    return this.enqueueWrite(Buffer.concat(frames));
+  }
+
+  expectResponse(): void {
+    this.currentSequenceId = 1;
+  }
+
+  /** Sends the queued packets. Resolves when the operating system has taken them. */
+  flushPackets(): Promise<void> {
+    const packets = this.batch.subarray(0, this.batchLength);
+    this.batch = Buffer.alloc(0);
+    this.batchLength = 0;
+    return this.enqueueWrite(packets);
+  }
+
+  private enqueueWrite(data: Buffer): Promise<void> {
+    this.pendingWrites += 1;
+    const write = this.pendingWrites === 1 ? this.writeNow(data) : this.writeTail.then(() => this.writeNow(data));
+    const settle = (): void => {
+      this.pendingWrites -= 1;
+    };
+    this.writeTail = write.then(settle, settle);
     return write;
+  }
+
+  private async writeNow(data: Buffer): Promise<void> {
+    if (this.writeFailure !== undefined) {
+      throw this.writeFailure;
+    }
+    if (data.length === 0) return;
+    try {
+      if (this.compression === undefined) await writeChunk(this.stream, data);
+      else await this.writeCompressed(data, this.compression);
+    } catch (cause) {
+      this.writeFailure = cause instanceof Error ? cause : new Error(String(cause));
+      this.stream.destroy();
+      throw this.writeFailure;
+    }
+  }
+
+  /** Changes the largest message accepted. It cannot grow beyond the `maxMessageBytes` of this channel. */
+  setMaxReadMessageBytes(maximum: number): void {
+    this.maxReadMessageBytes = Math.min(maximum, this.maxMessageBytes);
   }
 
   setMaxWriteMessageBytes(maximum: number): void {
     if (!Number.isSafeInteger(maximum) || maximum < 0 || maximum > 0xffff_ffff) {
       throw new RangeError('maxWriteMessageBytes must be between 0 and 4294967295');
     }
-    if (this.pendingWrites > 0) {
+    if (this.hasPendingWrites) {
       throw new MySqlProtocolError('Cannot change the write limit while writes are pending');
     }
     this.maxWriteMessageBytes = Math.min(maximum, this.maxMessageBytes);
   }
 
-  private async writePacketNow(payload: Buffer): Promise<void> {
-    let offset = 0;
-    do {
-      const payloadLength = Math.min(MYSQL_MAX_PACKET_PAYLOAD, payload.length - offset);
-      const frame = Buffer.allocUnsafe(MYSQL_PACKET_HEADER_LENGTH + payloadLength);
-      frame.writeUIntLE(payloadLength, 0, 3);
-      frame.writeUInt8(this.currentSequenceId, 3);
-      this.currentSequenceId = (this.currentSequenceId + 1) & 0xff;
-      if (payloadLength > 0) {
-        payload.copy(frame, MYSQL_PACKET_HEADER_LENGTH, offset, offset + payloadLength);
-      }
-      offset += payloadLength;
-      await this.writePacketFrame(frame);
-      if (payloadLength < MYSQL_MAX_PACKET_PAYLOAD) {
-        break;
-      }
-    } while (offset <= payload.length);
+  /** Copies a message into numbered frames. One that ends with a full frame needs an empty frame after it. */
+  private encodeFrames(payload: Uint8Array): Buffer {
+    const frameCount = Math.floor(payload.byteLength / MYSQL_MAX_PACKET_PAYLOAD) + 1;
+    const frames = Buffer.allocUnsafe(payload.byteLength + frameCount * MYSQL_PACKET_HEADER_LENGTH);
+    let position = 0;
+    for (let index = 0; index < frameCount; index += 1) {
+      const start = index * MYSQL_MAX_PACKET_PAYLOAD;
+      const length = Math.min(MYSQL_MAX_PACKET_PAYLOAD, payload.byteLength - start);
+      this.writeFrameHeader(frames, position, length);
+      position += MYSQL_PACKET_HEADER_LENGTH;
+      frames.set(frameCount === 1 ? payload : payload.subarray(start, start + length), position);
+      position += length;
+    }
+    return frames;
+  }
+
+  private writeFrameHeader(target: Buffer, position: number, payloadLength: number): void {
+    target.writeUInt32LE((payloadLength | (this.currentSequenceId << 24)) >>> 0, position);
+    this.currentSequenceId = (this.currentSequenceId + 1) & 0xff;
   }
 
   replaceStream(stream: Duplex): void {
-    if (this.pendingReads > 0 || this.pendingWrites > 0) {
+    if (this.pendingReads > 0 || this.hasPendingWrites) {
       throw new MySqlProtocolError('Cannot replace a stream while reads or writes are pending');
     }
     if (this.bufferedBytes !== 0) {
@@ -285,15 +390,16 @@ export class PacketChannel {
 
   detach(): number {
     const bufferedBytes = this.bufferedBytes;
-    this.decompressedChunks.length = 0;
-    this.decompressedChunkOffset = 0;
-    this.decompressedBufferedBytes = 0;
+    this.decompressed.clear();
+    this.decompressedFrames.length = 0;
+    this.batch = Buffer.alloc(0);
+    this.batchLength = 0;
     this.reader.detach();
     return bufferedBytes;
   }
 
   detachBuffered(): Buffer {
-    if (this.decompressedBufferedBytes !== 0) {
+    if (this.decompressed.length !== 0) {
       throw new MySqlProtocolError('Cannot detach compressed packet data');
     }
     return this.reader.detachBuffered();
@@ -309,10 +415,17 @@ export class PacketChannel {
     if (length > this.maxBufferedBytes) {
       throw new MySqlProtocolError('Requested read exceeds the buffered input limit');
     }
-    while (this.decompressedBufferedBytes < length) {
+    while (this.decompressed.length < length) {
       await this.readCompressedFrame();
     }
-    return this.takeDecompressedBytes(length);
+    return this.decompressed.take(length);
+  }
+
+  /** Returns the sequence ID of the compressed frame that starts at the next byte, if one does. */
+  private takeFrameStart(): number | undefined {
+    const position = this.decompressedBytes - this.decompressed.length;
+    while ((this.decompressedFrames[0]?.start ?? position) < position) this.decompressedFrames.shift();
+    return this.decompressedFrames[0]?.start === position ? this.decompressedFrames[0].sequenceId : undefined;
   }
 
   private async readCompressedFrame(): Promise<void> {
@@ -356,34 +469,10 @@ export class PacketChannel {
       throw new MySqlProtocolError('Buffered input limit exceeded after decompression');
     }
     if (payload.length > 0) {
-      this.decompressedChunks.push({ payload, sequenceId });
-      this.decompressedBufferedBytes += payload.length;
+      this.decompressedFrames.push({ start: this.decompressedBytes, sequenceId });
+      this.decompressed.push(payload);
+      this.decompressedBytes += payload.length;
     }
-  }
-
-  private takeDecompressedBytes(length: number): Buffer {
-    if (length === 0) {
-      return Buffer.alloc(0);
-    }
-    const result = Buffer.allocUnsafe(length);
-    let targetOffset = 0;
-    while (targetOffset < length) {
-      const chunk = this.decompressedChunks[0];
-      if (chunk === undefined) {
-        throw new MySqlProtocolError('Compressed packet buffer ended unexpectedly');
-      }
-      const available = chunk.payload.length - this.decompressedChunkOffset;
-      const copied = Math.min(available, length - targetOffset);
-      chunk.payload.copy(result, targetOffset, this.decompressedChunkOffset, this.decompressedChunkOffset + copied);
-      targetOffset += copied;
-      this.decompressedChunkOffset += copied;
-      this.decompressedBufferedBytes -= copied;
-      if (this.decompressedChunkOffset === chunk.payload.length) {
-        this.decompressedChunks.shift();
-        this.decompressedChunkOffset = 0;
-      }
-    }
-    return result;
   }
 
   private growDefaultBuffer(readAheadBytes: number, compressionEnabled: boolean): void {
@@ -402,14 +491,9 @@ export class PacketChannel {
     }
   }
 
-  private async writePacketFrame(frame: Buffer): Promise<void> {
-    const compression = this.compression;
-    if (compression === undefined) {
-      await writeChunk(this.stream, frame);
-      return;
-    }
-    for (let offset = 0; offset < frame.length; offset += MYSQL_MAX_PACKET_PAYLOAD) {
-      const uncompressedPayload = frame.subarray(offset, offset + MYSQL_MAX_PACKET_PAYLOAD);
+  private async writeCompressed(data: Buffer, compression: CompressionSettings): Promise<void> {
+    for (let offset = 0; offset < data.length; offset += MYSQL_MAX_PACKET_PAYLOAD) {
+      const uncompressedPayload = data.subarray(offset, offset + MYSQL_MAX_PACKET_PAYLOAD);
       let payload = uncompressedPayload;
       let uncompressedLength = 0;
       if (uncompressedPayload.length >= 50) {
@@ -445,7 +529,7 @@ function getMinimumBufferedBytes(maxReadMessageBytes: number, readAheadBytes: nu
 function writeChunk(stream: Duplex, chunk: Buffer): Promise<void> {
   return new Promise((resolve, reject) => {
     if (stream.destroyed || !stream.writable) {
-      reject(new Error('Cannot write to a closed connection'));
+      reject(connectionClosedError('Cannot write to a closed connection'));
       return;
     }
     stream.write(chunk, (error?: Error | null) => {

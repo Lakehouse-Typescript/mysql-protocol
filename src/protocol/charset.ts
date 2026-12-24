@@ -1,8 +1,9 @@
 import { TextDecoder } from 'node:util';
 import { MySqlProtocolError } from '../errors.js';
 
-export type MySqlCharacterEncoding = 'utf8mb3' | 'utf8mb4' | 'latin1';
+export type MySqlCharacterEncoding = 'utf8mb3' | 'utf8mb4' | 'latin1' | 'ascii';
 
+export const MYSQL_ASCII_COLLATION_ID = 11;
 export const MYSQL_BINARY_COLLATION_ID = 63;
 export const MYSQL_UTF8MB4_BINARY_COLLATION_ID = 46;
 
@@ -14,6 +15,7 @@ type MySqlCharacterSetCollation = {
 const collationDefinitions: readonly (readonly [number, string, MySqlCharacterEncoding])[] = [
   [5, 'latin1_german1_ci', 'latin1'],
   [8, 'latin1_swedish_ci', 'latin1'],
+  [MYSQL_ASCII_COLLATION_ID, 'ascii_general_ci', 'ascii'],
   [15, 'latin1_danish_ci', 'latin1'],
   [31, 'latin1_german2_ci', 'latin1'],
   [33, 'utf8mb3_general_ci', 'utf8mb3'],
@@ -22,6 +24,7 @@ const collationDefinitions: readonly (readonly [number, string, MySqlCharacterEn
   [47, 'latin1_bin', 'latin1'],
   [48, 'latin1_general_ci', 'latin1'],
   [49, 'latin1_general_cs', 'latin1'],
+  [65, 'ascii_bin', 'ascii'],
   [76, 'utf8mb3_tolower_ci', 'utf8mb3'],
   [83, 'utf8mb3_bin', 'utf8mb3'],
   [94, 'latin1_spanish_ci', 'latin1'],
@@ -204,17 +207,38 @@ for (const [charsetId, encoding] of [[0, 'utf8mb3'], [1, 'utf8mb4']] as const) {
 }
 
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-const latin1Decoder = new TextDecoder('windows-1252');
+/**
+ * Characters of the bytes 0x80 to 0x9f in Windows-1252, which MySQL calls latin1. All other bytes equal their code point.
+ * Not taken from TextDecoder, because that of Node.js 22 and 24.0 reads these bytes as control characters.
+ */
+const latin1SpecialCharacters = '\u20ac\x81\u201a\u0192\u201e\u2026\u2020\u2021\u02c6\u2030\u0160\u2039\u0152\x8d\u017d\x8f' +
+  '\x90\u2018\u2019\u201c\u201d\u2022\u2013\u2014\u02dc\u2122\u0161\u203a\u0153\x9d\u017e\u0178';
+const latin1CodePointToByte = new Map<number, number>(Array.from({ length: 256 }, (_, byte) =>
+  [latin1SpecialCharacters.codePointAt(byte - 0x80) ?? byte, byte]));
 
-const latin1CodePointToByte = new Map<number, number>();
-for (let byte = 0; byte <= 0xff; byte += 1) {
-  const decoded = latin1Decoder.decode(Uint8Array.of(byte));
-  const character = decoded === '\ufffd' ? String.fromCharCode(byte) : decoded;
-  const codePoint = character.codePointAt(0);
-  if (codePoint !== undefined && !latin1CodePointToByte.has(codePoint)) {
-    latin1CodePointToByte.set(codePoint, byte);
-  }
+/**
+ * JSON for a session of the given character set, which is what MySQL uses for it. Where MySQL would replace characters that the
+ * character set lacks, escapes keep them. They are the same bytes in every character set.
+ */
+export function toSessionJson(json: string, characterSet: number): string {
+  return getMySqlCharacterEncoding(characterSet) === 'utf8mb4'
+    ? json
+    : json.replace(/[^\x00-\x7f]/g, (unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, '0')}`);
 }
+
+/** Decodes Windows-1252 text. */
+export function decodeLatin1(bytes: Buffer, start: number, end: number): string {
+  const text = bytes.toString('latin1', start, end);
+  return latin1Special.test(text)
+    ? text.replace(latin1Specials, (character) => latin1SpecialCharacters[character.charCodeAt(0) - 0x80] ?? character)
+    : text;
+}
+
+const latin1Special = /[\x80-\x9f]/;
+const latin1Specials = /[\x80-\x9f]/g;
+/** Characters whose Windows-1252 byte, which MySQL calls latin1, equals their code point. */
+const latin1SameAsUnicode = /^[\x00-\x7f\xa0-\xff]*$/;
+const surrogate = /[\ud800-\udfff]/;
 
 export function isSupportedMySqlCharacterSet(characterSet: number): boolean {
   return Number.isInteger(characterSet) && characterSet >= 0 && collationById.has(characterSet);
@@ -232,12 +256,25 @@ export function getMySqlCharacterSetCollation(characterSet: number): MySqlCharac
   return collation;
 }
 
+/** Returns a collation that stands for a character set the server names, such as `utf8mb4`, if this package knows it. */
+export function getCollationIdOfCharacterSet(characterSetName: string): number | undefined {
+  switch (characterSetName.toLowerCase()) {
+    case 'utf8mb4': return 45;
+    case 'utf8':
+    case 'utf8mb3': return 33;
+    case 'latin1': return 8;
+    case 'ascii': return MYSQL_ASCII_COLLATION_ID;
+    default: return undefined;
+  }
+}
+
 export function getMySqlBinaryCollationId(characterSet: number): number {
   const definition = collationById.get(characterSet);
   if (definition === undefined) {
     throw new RangeError(`Unsupported MySQL character set collation ID ${characterSet}`);
   }
   if (definition.encoding === 'latin1') return 47;
+  if (definition.encoding === 'ascii') return 65;
   if (definition.encoding === 'utf8mb3') return 83;
   return definition.collation.collationName.startsWith('utf8mb4_0900_') ? 309 : MYSQL_UTF8MB4_BINARY_COLLATION_ID;
 }
@@ -274,6 +311,7 @@ export function getMySqlCharacterSetCollationId(
 export function encodeMySqlString(value: string, characterSet: number): Buffer {
   const encoding = getMySqlCharacterEncoding(characterSet);
   if (encoding === 'latin1') {
+    if (latin1SameAsUnicode.test(value)) return Buffer.from(value, 'latin1');
     const bytes = Buffer.allocUnsafe(value.length);
     let index = 0;
     for (const character of value) {
@@ -287,17 +325,34 @@ export function encodeMySqlString(value: string, characterSet: number): Buffer {
     return bytes;
   }
 
-  for (const character of value) {
-    const codePoint = character.codePointAt(0);
-    if (encoding === 'utf8mb3' && codePoint !== undefined && codePoint > 0xffff) {
-      throw new RangeError('String contains a supplementary character that MySQL utf8mb3 cannot encode');
-    }
+  if (encoding === 'ascii' && !/^[\x00-\x7f]*$/.test(value)) {
+    throw new RangeError('String contains a character that MySQL ascii cannot encode');
   }
-  const bytes = Buffer.from(value, 'utf8');
-  if (bytes.toString('utf8') !== value) {
+  if (!value.isWellFormed()) {
     throw new RangeError('String contains an unpaired surrogate that UTF-8 cannot encode');
   }
-  return bytes;
+  if (encoding === 'utf8mb3' && surrogate.test(value)) {
+    throw new RangeError('String contains a supplementary character that MySQL utf8mb3 cannot encode');
+  }
+  return Buffer.from(value, 'utf8');
+}
+
+/** Encodes text for people to read, such as an error message. A character the encoding lacks becomes `?`. */
+export function encodeMySqlStringLossy(value: string, characterSet: number): Buffer {
+  const encoding = getMySqlCharacterEncoding(characterSet);
+  const text = value.toWellFormed();
+  if (encoding === 'utf8mb4') return Buffer.from(text, 'utf8');
+  if (encoding === 'ascii') return Buffer.from(text.replace(/[^\x00-\x7f]/gu, '?'), 'latin1');
+  if (encoding === 'utf8mb3') return Buffer.from(text.replace(/[\u{10000}-\u{10ffff}]/gu, '?'), 'utf8');
+  return encodeMySqlString(text.replace(/[^\x00-\x7f\xa0-\xff]/gu, (character) =>
+    latin1CodePointToByte.has(character.codePointAt(0) ?? 0) ? character : '?'), characterSet);
+}
+
+/** Decodes text for people to read, such as an error message or a column name. Invalid bytes become U+FFFD. */
+export function decodeMySqlStringLossy(value: Uint8Array, characterSet: number): string {
+  return getMySqlCharacterEncoding(characterSet) === 'latin1'
+    ? decodeMySqlString(value, characterSet)
+    : Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString('utf8');
 }
 
 export function decodeMySqlString(value: Uint8Array, characterSet: number): string {
@@ -310,35 +365,24 @@ export function decodeMySqlBinlogQuery(value: Uint8Array, characterSet: number):
 }
 
 function decodeMySqlStringWithEncoding(value: Uint8Array, encoding: MySqlCharacterEncoding): string {
-  if (encoding === 'latin1') {
-    const decoded = latin1Decoder.decode(value);
-    const firstReplacement = decoded.indexOf('\ufffd');
-    if (firstReplacement < 0) {
-      return decoded;
+  const bytes = Buffer.isBuffer(value) ? value : Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+  if (encoding === 'latin1') return decodeLatin1(bytes, 0, bytes.length);
+  return decodeUtf8(bytes, 0, bytes.length, encoding === 'utf8mb3');
+}
+
+/** Decodes part of a buffer, and rejects invalid bytes instead of replacing them. */
+export function decodeUtf8(bytes: Buffer, start: number, end: number, threeByteOnly = false): string {
+  const decoded = bytes.toString('utf8', start, end);
+  // The fast decoder writes U+FFFD for an invalid byte, but the text can contain that character itself.
+  if (decoded.includes('\ufffd')) {
+    try {
+      utf8Decoder.decode(bytes.subarray(start, end));
+    } catch (cause) {
+      throw new MySqlProtocolError('MySQL string contains invalid UTF-8 bytes', { cause });
     }
-    const chunks: string[] = [];
-    let offset = 0;
-    for (let index = firstReplacement; index >= 0; index = decoded.indexOf('\ufffd', offset)) {
-      chunks.push(decoded.slice(offset, index), String.fromCharCode(value[index] ?? 0));
-      offset = index + 1;
-    }
-    chunks.push(decoded.slice(offset));
-    return chunks.join('');
   }
-  try {
-    const decoded = utf8Decoder.decode(value);
-    if (encoding === 'utf8mb3') {
-      for (const character of decoded) {
-        if ((character.codePointAt(0) ?? 0) > 0xffff) {
-          throw new MySqlProtocolError('MySQL utf8mb3 string contains a supplementary character');
-        }
-      }
-    }
-    return decoded;
-  } catch (cause) {
-    if (cause instanceof MySqlProtocolError) {
-      throw cause;
-    }
-    throw new MySqlProtocolError('MySQL string contains invalid UTF-8 bytes', { cause });
+  if (threeByteOnly && surrogate.test(decoded)) {
+    throw new MySqlProtocolError('MySQL utf8mb3 string contains a supplementary character');
   }
+  return decoded;
 }

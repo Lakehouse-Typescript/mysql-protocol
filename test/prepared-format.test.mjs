@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { MySqlColumnFlag, MySqlColumnType } from '../dist/protocol/messages.js';
+import { decodeColumnDefinition, encodeColumnDefinition, MySqlColumnFlag, MySqlColumnType } from '../dist/protocol/messages.js';
 import { decodeBinaryRow, encodeBinaryRow } from '../dist/protocol/prepared.js';
 
 function column(type, decimals = 31, flags = 0, columnLength = 12) {
@@ -56,4 +56,12 @@ test('prepared floating-point formatting handles small and large values', () => 
   assert.deepEqual(decodeBinaryRow(packet, columns), [
     '0.00000001', '1e15', '100000000000000000000000.00', '123456789012345600000.00',
   ]);
+});
+
+test('floating-point metadata preserves fractions unless a scale is specified', () => {
+  for (const type of [MySqlColumnType.Float, MySqlColumnType.Double]) {
+    const columns = [{ name: 'price', type }, { name: 'rounded', type, decimals: 0 }]
+      .map((options) => decodeColumnDefinition(encodeColumnDefinition(options)));
+    assert.deepEqual(decodeBinaryRow(encodeBinaryRow([35.25, 35.25], columns), columns), ['35.25', '35']);
+  }
 });

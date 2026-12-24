@@ -28,3 +28,9 @@ export {
   type MySqlGtidInterval,
   type MySqlGtidSetEntry,
 } from './gtid.js';
+export {
+  decodeBinlogRows,
+  type MySqlBinlogColumnDescription,
+  type MySqlBinlogRowChange,
+  type MySqlBinlogRowsOptions,
+} from './rows.js';

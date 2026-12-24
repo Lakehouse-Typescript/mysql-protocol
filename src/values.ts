@@ -1,0 +1,90 @@
+import { MySqlError } from './errors.js';
+import {
+  decodeMySqlString,
+  isSupportedMySqlCharacterSet,
+  MYSQL_BINARY_COLLATION_ID,
+  MYSQL_UTF8MB4_BINARY_COLLATION_ID,
+} from './protocol/charset.js';
+import { MySqlColumnType } from './protocol/messages.js';
+import { isBinaryColumn } from './protocol/prepared.js';
+import type { MySqlFieldValue, MySqlQueryResult, MySqlResultColumn } from './types.js';
+
+/** Turns the text MySQL sent for one value into a JavaScript value. SQL NULL and binary columns never reach a decoder. */
+export type MySqlValueDecoder = (text: string, column: MySqlResultColumn) => unknown;
+/** Decoders by column type, for example `{ [MySqlColumnType.NewDecimal]: Number }`. */
+export type MySqlValueDecoders = { readonly [Type in MySqlColumnType]?: MySqlValueDecoder | undefined };
+/** A row whose columns were not described with a type parameter. */
+export type MySqlRow = Record<string, unknown>;
+
+const defaultDecoders: MySqlValueDecoders = {
+  [MySqlColumnType.Tiny]: Number,
+  [MySqlColumnType.Short]: Number,
+  [MySqlColumnType.Int24]: Number,
+  [MySqlColumnType.Long]: Number,
+  [MySqlColumnType.LongLong]: BigInt,
+  [MySqlColumnType.Year]: Number,
+  [MySqlColumnType.Float]: Number,
+  [MySqlColumnType.Double]: Number,
+  [MySqlColumnType.Json]: (text) => JSON.parse(text),
+};
+
+/**
+ * Turns the positional rows of a query result into objects keyed by column name.
+ *
+ * Integers up to 32 bits, FLOAT, DOUBLE and YEAR become numbers, BIGINT a bigint, JSON a parsed value, and binary
+ * columns bytes. Every other type stays text: DECIMAL to keep its digits, dates because MySQL sends no time zone.
+ */
+export function decodeRows<Row extends object = MySqlRow>(
+  result: Pick<MySqlQueryResult, 'columns' | 'rows' | 'metadataAvailable'>,
+  decoders: MySqlValueDecoders = {},
+): Row[] {
+  return result.rows.map(rowDecoder<Row>(result, decoders));
+}
+
+export function rowDecoder<Row extends object>(
+  { columns, metadataAvailable }: Pick<MySqlQueryResult, 'columns' | 'metadataAvailable'>,
+  decoders: MySqlValueDecoders = {},
+): (row: readonly RawValue[]) => Row {
+  if (metadataAvailable === false) {
+    throw new MySqlError('The server sent rows without column names: read them by position with query()');
+  }
+  const names = new Set<string>();
+  for (const { name } of columns) {
+    if (names.has(name)) {
+      throw new MySqlError(`Two result columns are named "${name}": rename one with AS, or read rows by position with query()`, { code: 'ER_DUP_FIELDNAME' });
+    }
+    names.add(name);
+  }
+  const readers = columns.map((column) => createValueReader(column, decoders));
+  if (names.has('__proto__')) {
+    return (row) => Object.fromEntries(readers.map((read, index) => [columns[index]?.name, read(row[index] ?? null)])) as Row;
+  }
+  return (row) => {
+    const object: Record<string, unknown> = {};
+    for (let index = 0; index < columns.length; index += 1) {
+      const name = columns[index]?.name;
+      if (name !== undefined) object[name] = readers[index]?.(row[index] ?? null);
+    }
+    return object as Row;
+  };
+}
+
+/** Values that are neither text nor bytes are already decoded, so they pass unchanged. */
+type RawValue = MySqlFieldValue | number | bigint;
+
+function createValueReader(column: MySqlResultColumn, decoders: MySqlValueDecoders): (value: RawValue) => unknown {
+  if (isBinaryColumn(column)) return (value) => value;
+  const decoder = decoders[column.type] ?? defaultDecoders[column.type];
+  const characterSet = textCharacterSet(column);
+  // Bytes in a character set that this package does not know stay bytes.
+  const isKnownCharacterSet = isSupportedMySqlCharacterSet(characterSet);
+  return (value) => {
+    if (value instanceof Uint8Array && isKnownCharacterSet) value = decodeMySqlString(value, characterSet);
+    return decoder === undefined || typeof value !== 'string' ? value : decoder(value, column);
+  };
+}
+
+/** Numbers, dates and JSON are labelled as binary although they are text. Bytes of JSON are taken for UTF-8. */
+function textCharacterSet(column: MySqlResultColumn): number {
+  return column.characterSet === MYSQL_BINARY_COLLATION_ID ? MYSQL_UTF8MB4_BINARY_COLLATION_ID : column.characterSet;
+}

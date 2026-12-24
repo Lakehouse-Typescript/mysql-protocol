@@ -41,6 +41,8 @@ Use `authentication: { mode: 'trust' }` for environments where the application
 provides its own access control. Password mode supports
 `mysql_native_password`, `caching_sha2_password`, and `sha256_password`.
 `getAdditionalFactors` can provide up to two additional authentication factors.
+A wrong password and an unknown user get the same answer, `ER_ACCESS_DENIED_ERROR`
+with the text that MySQL uses.
 
 ## Return query results
 
@@ -50,7 +52,9 @@ The `execute` callback receives a `MySqlQueryExecution`:
   positional parameters, and negotiated query attributes.
 - `context` contains the authenticated user, selected database, character set,
   connection attributes, connection ID, TLS state, and server status flags.
-- `signal` is aborted when the client cancels or closes the operation.
+- `signal` is aborted when the client disconnects, or when the same user stops the
+  query with `KILL QUERY` and its connection ID. The server answers that command
+  itself; for an ID it does not know, the command reaches `execute`.
 - `foundRowsRequested` and `multiStatementsEnabled` report negotiated session
   behavior.
 
@@ -60,14 +64,40 @@ async iterable. For an update, return values such as `affectedRows`, `insertId`,
 array of result sets when the client and server negotiate multi-statement
 support.
 
+## Fail a query
+
+Throw a `MySqlError` to report a failure. Its `code` is MySQL's name for the
+error, which also sets the error number and SQLSTATE that drivers look at:
+
+```ts
+import { createMySqlProtocolServer, MySqlError } from 'mysql-protocol';
+
+const server = createMySqlProtocolServer({
+  authentication: { mode: 'trust' },
+  execute: ({ input }) => {
+    throw new MySqlError(`Cannot run ${input.sql}`, { code: 'ER_NOT_SUPPORTED_YET' });
+  },
+  onError: (error, session) => console.error(session?.user, error),
+});
+```
+
+Pass `errno` and `sqlState` for an error without a name in `MySqlErrorCode`. Any
+other error is sent as `Internal server error`, so its text stays on the server.
+`onError` receives every error in full.
+
+## Describe prepared statements
+
 Use `describe` to provide parameter and result metadata for prepared
 statements. It can return `parameterTypes` and `columns`; the server uses
-`VAR_STRING` for result columns whose type is omitted. A custom `describe`
+`VAR_STRING` for result columns whose type is omitted. Set `decimals` on a
+`FLOAT` or `DOUBLE` column for a fixed number of digits; without it, values keep
+their own digits. A custom `describe`
 callback is useful when parameter counts depend on session `sql_mode`.
 
 String result values follow each column's `characterSet` metadata, which
-defaults to the active session collation. `Buffer` values preserve their
-bytes. JavaScript `Date` values use UTC fields and MySQL `DATE`/`DATETIME` years
+defaults to the active session collation. JSON for a session that is not UTF-8 has
+other characters than ASCII as `\uXXXX`. `Uint8Array` values preserve their
+bytes. `true` and `false` are sent as 1 and 0. JavaScript `Date` values use UTC fields and MySQL `DATE`/`DATETIME` years
 1000–9999. SQL date/time strings preserve their supplied fields and
 microseconds.
 
@@ -81,13 +111,19 @@ microseconds.
 - Set `characterSet` to choose the server's initial collation ID.
 - Set `maxMessageBytes`, `maxLongDataBytes`, and `maxBufferedBytes` to control
   protocol message, staged parameter, and receive buffer limits.
+- `connectionTimeoutMs` is the time a client has to log in, 10 seconds by default.
+  Until then, its messages can have at most 128 KiB.
+- Set `maxConnections` to refuse further clients with `ER_CON_COUNT_ERROR`.
 - Set `serverVersion` when the adapter should identify as a particular MySQL or
   MariaDB version for protocol behavior.
 
 The server tracks schema changes from `COM_INIT_DB` and connection resets.
 `onConnect`, `onResetConnection`, and `onClose` let the application coordinate
 its own session state. `onError` receives protocol or callback errors and the
-session context when it is available.
+session context when it is available. A client that only disconnects is no error.
+
+Rows are sent in blocks of up to 64 KiB. Rows of an async iterable that delivers
+them slowly leave at once.
 
 ## Optional protocol features
 
@@ -100,6 +136,9 @@ Set `allowLocalInfile: true` to advertise LOCAL INFILE support. During query
 execution, call `execution.requestLocalInfile(filename, onChunk)` to receive
 the requested file as byte chunks. The client chooses the available source
 through its `localInfile` callback.
+
+Commands without a handler, and those that this package does not know, fail with an
+error and leave the client connected.
 
 Set `replicateBinlog` to provide raw binary log events to replication clients.
 Each event includes its 19-byte common header and any event checksum. The

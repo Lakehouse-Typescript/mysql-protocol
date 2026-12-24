@@ -37,8 +37,7 @@ export function createCachingSha2PasswordResponse(password: string, challenge: U
   }
   const first = createHash('sha256').update(password, 'utf8').digest();
   const second = createHash('sha256').update(first).digest();
-  const third = createHash('sha256').update(second).digest();
-  const challengeHash = createHash('sha256').update(third).update(challenge).digest();
+  const challengeHash = createHash('sha256').update(second).update(challenge).digest();
   return xorBuffers(first, challengeHash);
 }
 
@@ -121,7 +120,7 @@ function decryptSha2PasswordBytes(
   const clearText = xorBuffers(obscured, challenge);
   const terminator = clearText.indexOf(0);
   if (terminator < 0 || terminator !== clearText.length - 1) {
-    throw new MySqlError(`Encrypted ${plugin} response is malformed`, { code: 1045, fatal: true });
+    throw new MySqlError(`Encrypted ${plugin} response is malformed`, { code: 'ER_ACCESS_DENIED_ERROR', fatal: true });
   }
   return clearText.subarray(0, terminator);
 }
@@ -142,11 +141,10 @@ export function getAuthenticationResponse(
       return createSha256PasswordResponse(password);
     }
     throw new MySqlError('sha256_password requires a secure or RSA-encrypted password response', {
-      code: 2061,
-      sqlState: 'HY000',
+      code: 'CR_AUTH_PLUGIN_ERR',
     });
   }
-  throw new MySqlError(`Unsupported MySQL authentication plugin '${plugin}'`, { code: 2059, sqlState: 'HY000' });
+  throw new MySqlError(`Unsupported MySQL authentication plugin '${plugin}'`, { code: 'CR_AUTH_PLUGIN_CANNOT_LOAD' });
 }
 
 export function verifyAuthenticationResponse(

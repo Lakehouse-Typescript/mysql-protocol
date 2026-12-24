@@ -18,14 +18,14 @@ const pool = new MySqlProtocolPool({
 });
 
 try {
-  const results = await pool.query('SELECT CURRENT_TIMESTAMP');
-  console.log(results[0]?.rows);
+  const users = await pool.queryRows<{ id: number; name: string }>('SELECT id, name FROM users');
+  console.log(users[0]?.name);
 } finally {
   await pool.end();
 }
 ```
 
-`pool.query()` and `pool.queryStream()` acquire a connection, run the operation,
+`pool.queryRows()`, `pool.query()` and `pool.queryStream()` acquire a connection, run the operation,
 and return the connection to the pool.
 
 ## Share a session
@@ -42,7 +42,8 @@ await pool.withConnection(async (connection) => {
 });
 ```
 
-You can also call `connect()` and release the returned lease yourself:
+You can also call `connect()` and release the returned lease yourself.
+`connect({ signal })` stops waiting for a connection when the signal aborts:
 
 ```ts
 const connection = await pool.connect();
@@ -53,20 +54,21 @@ try {
 }
 ```
 
-Call `connection.release(error)` to discard a connection after an operation
-fails. `withConnection()` handles release automatically and discards the
-connection if its callback throws.
+Call `connection.release(error)` to close a connection instead of returning it.
+`withConnection()` handles release automatically. When its callback throws, the
+connection returns to the pool as well, which rolls back an open transaction. It
+is closed only if it is broken, or if one of its calls is still running.
 
 ## Connection cleanup
 
 The pool resets a connection before reusing it, then restores the configured
 database and the initial multi-statement setting. Applications that keep
 session-specific data outside MySQL can call `resetConnection()` explicitly.
-Reset clears session state and invalidates prepared statements.
+Reset clears session state and invalidates prepared statements. It takes one round
+trip after each lease, or two with compression or after a change of the database.
 
-Set `database` in the pool options to reuse connections across leases. When no
-database is configured, the pool opens a fresh connection for each lease so
-each operation starts with the server's default database.
+MySQL cannot go back to having no default database. In a pool without `database`,
+a connection that selected one is therefore closed after its lease.
 
 Prepared statement handles belong to their lease and are invalidated when the
 lease is released. If a lease changes user, the pool restores its configured

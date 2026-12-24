@@ -1,12 +1,13 @@
-import { randomBytes, timingSafeEqual, type KeyObject } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { TLSSocket, type SecureContext } from 'node:tls';
 import type { Socket } from 'node:net';
 import { debuglog } from 'node:util';
 import { MySqlError, MySqlProtocolError } from './errors.js';
-import { decryptCachingSha2PasswordBytes, decryptSha256PasswordBytes, verifyAuthenticationResponse } from './auth.js';
+import { decryptSha256PasswordBytes, verifyAuthenticationResponse } from './auth.js';
 import { BufferReader, BufferWriter } from './protocol/codec.js';
 import { MYSQL_MAX_PACKET_PAYLOAD, PacketChannel } from './protocol/packet.js';
-import { parseSetNamesCharacterSets } from './protocol/set-names.js';
+import { mayChangeSession, parseSetNamesCharacterSets } from './protocol/set-names.js';
+import { isConnectionClosedError } from './protocol/socket-reader.js';
 import {
   ColumnDefinitionOptions,
   decodeMySqlString,
@@ -56,15 +57,24 @@ import type {
 } from './types.js';
 
 const serverDebug = debuglog('mysql-protocol:server');
+const defaultMaximumMessageBytes = 64 * 1024 * 1024;
+/** Enough for a login with 64 KiB of connection attributes, which is what MySQL accepts. */
+const maximumLoginMessageBytes = 128 * 1024;
+
+export interface AuthenticationKeys {
+  readonly privateKey: string;
+  readonly publicKey: Buffer;
+}
 
 interface ConnectionServices {
   readonly secureContext: SecureContext | undefined;
-  readonly authenticationPrivateKey: string | Buffer | KeyObject;
-  readonly authenticationPublicKey: Buffer;
+  readonly getAuthenticationKeys: () => Promise<AuthenticationKeys>;
   readonly nextConnectionId: () => number;
   readonly getStatistics: () => string;
   readonly recordQuery: () => void;
   readonly reportError: (error: Error, context?: MySqlSessionContext) => void;
+  /** Stops the statement of another session. Returns false when this user has no such session. */
+  readonly killQuery: (connectionId: number, user: string) => boolean;
 }
 
 interface PreparedServerStatement {
@@ -92,10 +102,24 @@ type MutableMySqlSessionContext = {
   -readonly [Property in keyof MySqlSessionContext]: MySqlSessionContext[Property];
 };
 
+const closeTimeoutMs = 1000;
+
+/**
+ * Closes a connection after what is still to be sent. Input is read and dropped meanwhile, because closing with unread input
+ * would discard the last message. A client that does not close its side is cut off.
+ */
+export function endConnection(stream: Socket): void {
+  if (stream.destroyed) return;
+  const timeout = setTimeout(() => stream.destroy(), closeTimeoutMs);
+  stream.once('close', () => clearTimeout(timeout));
+  stream.resume();
+  stream.end();
+}
+
 export class MySqlConnection {
   private stream: Socket | TLSSocket;
   private readonly channel: PacketChannel;
-  private readonly connectionId: number;
+  readonly connectionId: number;
   private readonly authChallenge = randomBytes(20);
   private clientCapabilities = 0;
   private characterSet = 45;
@@ -133,7 +157,7 @@ export class MySqlConnection {
 
   async run(): Promise<void> {
     try {
-      await this.handshake();
+      await this.logIn();
       if (this.context === undefined) {
         return;
       }
@@ -156,11 +180,13 @@ export class MySqlConnection {
       }
     } catch (cause) {
       const error = cause instanceof Error ? cause : new Error(String(cause));
-      const peerClosed = this.socket.destroyed || this.stream.destroyed || error.message === 'Peer closed the connection' || error.message === 'Connection closed';
+      const isProtocolError = cause instanceof MySqlProtocolError;
+      const peerClosed = isConnectionClosedError(error) || (this.stream.destroyed && !isProtocolError);
       if (!peerClosed) {
         this.services.reportError(error, this.context);
       }
-      if (!peerClosed && !this.stream.destroyed && !(cause instanceof MySqlProtocolError)) {
+      const explained = !isProtocolError || cause.code === 'ER_NET_PACKET_TOO_LARGE';
+      if (!peerClosed && !this.stream.destroyed && explained) {
         try {
           await this.sendError(error);
         } catch {
@@ -187,9 +213,29 @@ export class MySqlConnection {
           this.services.reportError(cause instanceof Error ? cause : new Error(String(cause)), this.context);
         }
       }
-      if (!this.stream.destroyed) {
-        this.stream.end();
-      }
+      endConnection(this.stream);
+    }
+  }
+
+  /** Stops the statement this session is running. Returns false when the session belongs to another user. */
+  killQuery(user: string): boolean {
+    if (this.context?.user !== user) return false;
+    this.activeAbort?.abort(new MySqlError('Query execution was interrupted', { code: 'ER_QUERY_INTERRUPTED' }));
+    return true;
+  }
+
+  /** Runs the handshake with a deadline and a small message limit, because anyone can get this far. */
+  private async logIn(): Promise<void> {
+    const { connectionTimeoutMs = 10_000 } = this.options;
+    this.channel.setMaxReadMessageBytes(Math.min(this.options.maxMessageBytes ?? defaultMaximumMessageBytes, maximumLoginMessageBytes));
+    const timeout = connectionTimeoutMs === 0 ? undefined : setTimeout(() => {
+      serverDebug('connection %d did not log in within %d ms', this.connectionId, connectionTimeoutMs);
+      this.stream.destroy();
+    }, connectionTimeoutMs);
+    try {
+      await this.handshake();
+    } finally {
+      clearTimeout(timeout);
     }
   }
 
@@ -221,7 +267,7 @@ export class MySqlConnection {
       }
       if (this.services.secureContext === undefined) {
         this.clientCapabilities = (sslCapabilities & serverCapabilities) >>> 0;
-        await this.sendError(new MySqlError('MySQL server TLS is not configured', { code: 2026, sqlState: 'HY000', fatal: true }));
+        await this.sendError(new MySqlError('MySQL server TLS is not configured', { code: 'CR_SSL_CONNECTION_ERROR', fatal: true }));
         return;
       }
       const bufferedTlsBytes = this.channel.detachBuffered();
@@ -229,6 +275,7 @@ export class MySqlConnection {
         this.socket.unshift(bufferedTlsBytes);
       }
       const tlsSocket = new TLSSocket(this.socket, { isServer: true, secureContext: this.services.secureContext });
+      tlsSocket.on('error', (error) => serverDebug('TLS error: %s', error.message));
       this.stream = tlsSocket;
       this.channel.replaceStream(tlsSocket);
       this.secure = true;
@@ -238,7 +285,7 @@ export class MySqlConnection {
       if (responsePacket.length >= 4) {
         this.clientCapabilities = (responsePacket.readUInt32LE(0) & serverCapabilities) >>> 0;
       }
-      await this.sendError(new MySqlError('A secure MySQL connection is required', { code: 3159, sqlState: 'HY000', fatal: true }));
+      await this.sendError(new MySqlError('A secure MySQL connection is required', { code: 'ER_SECURE_TRANSPORT_REQUIRED', fatal: true }));
       return;
     } else if (this.socket.remoteAddress === undefined) {
       this.secure = true;
@@ -270,9 +317,9 @@ export class MySqlConnection {
       connectionAttributes: response.attributes,
       ...(this.socket.remoteAddress === undefined ? {} : { remoteAddress: this.socket.remoteAddress }),
     };
-    const authenticated = await this.authenticate(response.authResponse, authRequest);
+    const { authenticated, usingPassword } = await this.authenticate(response.authResponse, authRequest);
     if (!authenticated) {
-      await this.sendError(new MySqlError('Access denied for MySQL user', { code: 1045, sqlState: '28000' }));
+      await this.sendError(this.accessDenied(response.user, usingPassword));
       return;
     }
 
@@ -292,31 +339,39 @@ export class MySqlConnection {
       : hasCapability(this.clientCapabilities, MySqlCapability.ZstdCompressionAlgorithm)
         ? 'zstd'
         : undefined;
+    this.channel.setMaxReadMessageBytes(this.options.maxMessageBytes ?? defaultMaximumMessageBytes);
     if (compression !== undefined) {
       this.channel.enableCompression(compression, response.zstdCompressionLevel ?? 3);
     }
     serverDebug('accepted connection %d for user %s', this.connectionId, response.user);
   }
 
-  private async authenticate(initialResponse: Buffer, request: MySqlAuthenticationRequest): Promise<boolean> {
+  private accessDenied(user: string, usingPassword: boolean): MySqlError {
+    const host = this.socket.remoteAddress ?? 'localhost';
+    return new MySqlError(`Access denied for user '${user}'@'${host}' (using password: ${usingPassword ? 'YES' : 'NO'})`, {
+      code: 'ER_ACCESS_DENIED_ERROR',
+      fatal: true,
+    });
+  }
+
+  private async authenticate(
+    initialResponse: Buffer,
+    request: MySqlAuthenticationRequest,
+  ): Promise<{ readonly authenticated: boolean; readonly usingPassword: boolean }> {
     const config = this.options.authentication;
     if (config.mode === 'trust') {
-      return true;
+      return { authenticated: true, usingPassword: false };
     }
     const plugin = config.plugin ?? this.serverAuthPlugin();
     let expectedPassword: string | null;
     try {
       expectedPassword = await config.getPassword({ ...request, authPluginName: plugin });
+      if (expectedPassword !== null && typeof expectedPassword !== 'string') {
+        throw new TypeError('MySQL password provider must return a string or null');
+      }
     } catch (cause) {
       this.services.reportError(cause instanceof Error ? cause : new Error(String(cause)));
-      return false;
-    }
-    if (expectedPassword === null) {
-      return false;
-    }
-    if (typeof expectedPassword !== 'string') {
-      this.services.reportError(new TypeError('MySQL password provider must return a string or null'));
-      return false;
+      expectedPassword = null;
     }
     let response = initialResponse;
     if (request.authPluginName !== plugin) {
@@ -329,11 +384,18 @@ export class MySqlConnection {
       await this.channel.writePacket(authSwitch);
       response = await this.channel.readPacket();
     }
+    const usingPassword = !isEmptyPasswordResponse(response);
 
-    if (!await this.verifyPasswordFactor(plugin, expectedPassword, this.authChallenge, response)) {
-      return false;
-    }
+    // An unknown user goes through the same exchange as a known one, so that the difference does not show.
+    const password = expectedPassword ?? randomBytes(20).toString('hex');
+    const verified = await this.verifyPasswordFactor(plugin, password, this.authChallenge, response);
+    const authenticated = verified && expectedPassword !== null && await this.verifyAdditionalFactors(plugin, request);
+    return { authenticated, usingPassword };
+  }
 
+  private async verifyAdditionalFactors(plugin: string, request: MySqlAuthenticationRequest): Promise<boolean> {
+    const config = this.options.authentication;
+    if (config.mode === 'trust') return true;
     let additionalFactors;
     try {
       additionalFactors = await config.getAdditionalFactors?.({ ...request, authPluginName: plugin }) ?? [];
@@ -387,37 +449,14 @@ export class MySqlConnection {
       return this.verifySha256Password(expectedPasswordBytes, challenge, response);
     }
     if (plugin !== 'caching_sha2_password') {
-      throw new MySqlError(`Unsupported server authentication plugin '${plugin}'`, { code: 2059, sqlState: 'HY000' });
+      throw new MySqlError(`Unsupported server authentication plugin '${plugin}'`, { code: 'CR_AUTH_PLUGIN_CANNOT_LOAD' });
     }
-    if (verifyAuthenticationResponse(plugin, password, challenge, response)) {
-      await this.channel.writePacket(Buffer.from([0x01, 0x03]));
-      return true;
-    }
-
-    await this.channel.writePacket(Buffer.from([0x01, 0x04]));
-    let passwordPacket = await this.channel.readPacket();
-    if (passwordPacket.length === 1 && passwordPacket[0] === 0x02) {
-      await this.channel.writePacket(Buffer.concat([Buffer.from([0x01]), this.services.authenticationPublicKey]));
-      passwordPacket = await this.channel.readPacket();
-      try {
-        const decrypted = decryptCachingSha2PasswordBytes(passwordPacket, challenge, this.services.authenticationPrivateKey);
-        return constantTimeBufferEqual(expectedPasswordBytes, decrypted);
-      } catch {
-        return false;
-      }
-    }
-    if (this.secure) {
-      if (passwordPacket.length === 0 || passwordPacket[passwordPacket.length - 1] !== 0) {
-        return false;
-      }
-      return constantTimeBufferEqual(expectedPasswordBytes, passwordPacket.subarray(0, -1));
-    }
-    try {
-      const decrypted = decryptCachingSha2PasswordBytes(passwordPacket, challenge, this.services.authenticationPrivateKey);
-      return constantTimeBufferEqual(expectedPasswordBytes, decrypted);
-    } catch {
-      return false;
-    }
+    // MySQL asks for the password itself when it has no hash to compare with. This server always knows the password, so a wrong
+    // response is final, and an empty password needs no further packet.
+    if (isEmptyPasswordResponse(response)) return password === '';
+    if (password === '' || !verifyAuthenticationResponse(plugin, password, challenge, response)) return false;
+    await this.channel.writePacket(Buffer.from([0x01, 0x03]));
+    return true;
   }
 
   private async verifySha256Password(
@@ -425,20 +464,21 @@ export class MySqlConnection {
     challenge: Buffer,
     response: Buffer,
   ): Promise<boolean> {
-    if (response.length === 0 || (response.length === 1 && response[0] === 0)) {
+    if (isEmptyPasswordResponse(response)) {
       return expectedPasswordBytes.length === 0;
     }
     let passwordPacket = response;
     if (!this.secure) {
+      const { privateKey, publicKey } = await this.services.getAuthenticationKeys();
       if (response.length === 1 && response[0] === 0x01) {
-        await this.channel.writePacket(Buffer.concat([Buffer.from([0x01]), this.services.authenticationPublicKey]));
+        await this.channel.writePacket(Buffer.concat([Buffer.from([0x01]), publicKey]));
         passwordPacket = await this.channel.readPacket();
       }
       try {
         const decrypted = decryptSha256PasswordBytes(
           passwordPacket,
           challenge,
-          this.services.authenticationPrivateKey,
+          privateKey,
         );
         return constantTimeBufferEqual(expectedPasswordBytes, decrypted);
       } catch {
@@ -494,7 +534,7 @@ export class MySqlConnection {
             const query = decodeQueryPacket(
               body,
               hasCapability(this.clientCapabilities, MySqlCapability.QueryAttributes),
-              this.options.maxMessageBytes ?? 64 * 1024 * 1024,
+              this.options.maxMessageBytes ?? defaultMaximumMessageBytes,
               this.characterSet,
             );
             await this.handleQuery(query.sql, false, [], undefined, query.attributes);
@@ -527,13 +567,13 @@ export class MySqlConnection {
           const option = body.readUInt16LE(0);
           if (option === MySqlSetOption.MultiStatementsOn) {
             if (this.options.multiStatements !== true) {
-              throw new MySqlError('Multi-statement queries are not supported by this server adapter', { code: 1235, sqlState: '42000' });
+              throw new MySqlError('Multi-statement queries are not supported by this server adapter', { code: 'ER_NOT_SUPPORTED_YET' });
             }
             this.multiStatementsEnabled = true;
           } else if (option === MySqlSetOption.MultiStatementsOff) {
             this.multiStatementsEnabled = false;
           } else {
-            throw new MySqlError(`Unsupported COM_SET_OPTION value ${option}`, { code: 1235, sqlState: '42000' });
+            throw new MySqlError(`Unsupported COM_SET_OPTION value ${option}`, { code: 'ER_NOT_SUPPORTED_YET' });
           }
           await this.sendCommandEof();
           return true;
@@ -542,13 +582,13 @@ export class MySqlConnection {
           return await this.handleBinlogDump(body, false);
         case MySqlCommand.BinlogDumpGtid:
           return await this.handleBinlogDump(body, true);
+        case MySqlCommand.RegisterSlave:
+          // Replicas announce themselves before they ask for the binary log. The content is only for the server's own listing.
+          if (this.options.replicateBinlog === undefined) throw unknownCommand(command);
+          await this.sendOk();
+          return true;
         default:
-          await this.sendError(new MySqlError(`Unsupported MySQL command ${command ?? -1}`, {
-            code: 1047,
-            sqlState: '08S01',
-            fatal: true,
-          }));
-          return false;
+          throw unknownCommand(command);
       }
     } catch (cause) {
       const error = cause instanceof Error ? cause : new Error(String(cause));
@@ -568,7 +608,7 @@ export class MySqlConnection {
       throw new MySqlProtocolError('Command received before authentication');
     }
     if (body.includes(0)) {
-      throw new MySqlError('Database name contains a zero byte', { code: 1049, sqlState: '42000' });
+      throw new MySqlError('Database name contains a zero byte', { code: 'ER_BAD_DB_ERROR' });
     }
     this.context.database = decodeMySqlString(body, this.characterSet);
     const sessionState = hasCapability(this.clientCapabilities, MySqlCapability.SessionTrack)
@@ -591,18 +631,18 @@ export class MySqlConnection {
     const table = decodeMySqlString(tableBytes, this.characterSet);
     const wildcard = decodeMySqlString(wildcardBytes, this.characterSet);
     if (this.context.database.length === 0) {
-      throw new MySqlError('No database selected', { code: 1046, sqlState: '3D000' });
+      throw new MySqlError('No database selected', { code: 'ER_NO_DB_ERROR' });
     }
     const listFields = this.options.listFields;
     if (listFields === undefined) {
-      throw new MySqlError('COM_FIELD_LIST is not configured', { code: 1235, sqlState: '42000' });
+      throw new MySqlError('COM_FIELD_LIST is not configured', { code: 'ER_NOT_SUPPORTED_YET' });
     }
     const columns = await listFields({ table, wildcard, context: this.context });
     if (!Array.isArray(columns)) {
       throw new TypeError('listFields must return an array of column definitions');
     }
     for (const column of columns) {
-      await this.channel.writePacket(encodeFieldListColumnDefinition({
+      await this.channel.queuePacket(encodeFieldListColumnDefinition({
         ...column,
         schema: column.schema ?? this.context.database,
         table: column.table ?? table,
@@ -621,7 +661,7 @@ export class MySqlConnection {
       throw new MySqlProtocolError('Command received before authentication');
     }
     if (this.options.onDebug === undefined) {
-      throw new MySqlError('COM_DEBUG is not configured', { code: 1235, sqlState: '42000' });
+      throw new MySqlError('COM_DEBUG is not configured', { code: 'ER_NOT_SUPPORTED_YET' });
     }
     await this.options.onDebug(this.context);
     await this.sendCommandEof();
@@ -641,23 +681,18 @@ export class MySqlConnection {
       connectionAttributes: request.attributes,
       ...(this.socket.remoteAddress === undefined ? {} : { remoteAddress: this.socket.remoteAddress }),
     };
-    let authenticated: boolean;
+    let result: Awaited<ReturnType<MySqlConnection['authenticate']>>;
     try {
-      authenticated = await this.authenticate(request.authResponse, authRequest);
+      result = await this.authenticate(request.authResponse, authRequest);
     } catch (cause) {
       throw new MySqlError('MySQL user change authentication failed', {
-        code: 1045,
-        sqlState: '28000',
+        code: 'ER_ACCESS_DENIED_ERROR',
         fatal: true,
         cause,
       });
     }
-    if (!authenticated) {
-      await this.sendError(new MySqlError('Access denied for MySQL user', {
-        code: 1045,
-        sqlState: '28000',
-        fatal: true,
-      }));
+    if (!result.authenticated) {
+      await this.sendError(this.accessDenied(request.user, result.usingPassword));
       return false;
     }
 
@@ -666,8 +701,7 @@ export class MySqlConnection {
       await this.options.onResetConnection?.(Object.freeze({ ...this.context }));
     } catch (cause) {
       throw new MySqlError('Unable to clear MySQL session state while changing users', {
-        code: 1105,
-        sqlState: 'HY000',
+        code: 'ER_UNKNOWN_ERROR',
         fatal: true,
         cause,
       });
@@ -690,7 +724,7 @@ export class MySqlConnection {
 
   private async handleBinlogDump(body: Buffer, gtidMode: boolean): Promise<boolean> {
     if (this.options.replicateBinlog === undefined) {
-      await this.sendError(new MySqlError('This MySQL server adapter has no binary log source configured', { code: 1236, sqlState: 'HY000' }));
+      await this.sendError(new MySqlError('This MySQL server adapter has no binary log source configured', { code: 'ER_SOURCE_FATAL_ERROR_READING_BINLOG' }));
       return true;
     }
 
@@ -714,7 +748,7 @@ export class MySqlConnection {
           (request.nonBlocking && isMariaDbServerVersion(this.options.serverVersion))) {
           await this.channel.writePacket(encodeEofPacket(this.context?.statusFlags ?? MySqlServerStatus.AutoCommit));
         } else {
-          await this.sendError(new MySqlError('The configured binary log source has reached its end', { code: 1236, sqlState: 'HY000' }));
+          await this.sendError(new MySqlError('The configured binary log source has reached its end', { code: 'ER_SOURCE_FATAL_ERROR_READING_BINLOG' }));
         }
       }
       return false;
@@ -798,16 +832,24 @@ export class MySqlConnection {
       throw new MySqlProtocolError('Command received before authentication');
     }
     this.services.recordQuery();
+    // A client stops a statement by sending KILL QUERY on another connection. Other forms of KILL reach `execute`.
+    const kill = sql.length > 100 ? null : /^\s*KILL\s+QUERY\s+(\d+)\s*;?\s*$/i.exec(sql);
+    if (kill !== null && this.services.killQuery(Number(kill[1]), this.context.user)) {
+      await this.sendOk();
+      return;
+    }
     const input: MySqlQueryInput = prepared
       ? { mode: 'prepared', sql, parameters, ...(attributes.length === 0 ? {} : { attributes }) }
       : { mode: 'query', sql, parameters: [], ...(attributes.length === 0 ? {} : { attributes }) };
     const initialCharacterSet = this.characterSet;
-    const resultCharacterSets = parseSetNamesCharacterSets(
-      sql,
-      initialCharacterSet,
-      this.options.characterSet ?? 45,
-      this.options.serverVersion ?? '8.4.0-mysql-protocol',
-    );
+    const resultCharacterSets = mayChangeSession(sql, this.multiStatementsEnabled)
+      ? parseSetNamesCharacterSets(
+          sql,
+          initialCharacterSet,
+          this.options.characterSet ?? 45,
+          this.options.serverVersion ?? '8.4.0-mysql-protocol',
+        )
+      : [];
     const controller = new AbortController();
     this.activeAbort = controller;
     let localInfileTask: Promise<void> | undefined;
@@ -816,10 +858,10 @@ export class MySqlConnection {
       hasCapability(this.clientCapabilities, MySqlCapability.LocalFiles)
       ? (filename: string, onChunk: MySqlLocalInfileChunkHandler): Promise<void> => {
           if (!executionCallbackActive) {
-            return Promise.reject(new MySqlError('LOCAL INFILE must be requested during query execution', { code: 2014, sqlState: 'HY000' }));
+            return Promise.reject(new MySqlError('LOCAL INFILE must be requested during query execution', { code: 'CR_COMMANDS_OUT_OF_SYNC' }));
           }
           if (localInfileTask !== undefined) {
-            return Promise.reject(new MySqlError('A query can request LOCAL INFILE only once', { code: 1235, sqlState: '42000' }));
+            return Promise.reject(new MySqlError('A query can request LOCAL INFILE only once', { code: 'ER_NOT_SUPPORTED_YET' }));
           }
           localInfileTask = this.requestLocalInfile(filename, onChunk);
           return localInfileTask;
@@ -856,6 +898,9 @@ export class MySqlConnection {
         resultCharacterSets,
         initialCharacterSet,
       );
+    } catch (cause) {
+      const { signal } = controller;
+      throw signal.aborted && signal.reason instanceof MySqlError ? signal.reason : cause;
     } finally {
       if (this.activeAbort === controller) {
         this.activeAbort = undefined;
@@ -907,7 +952,7 @@ export class MySqlConnection {
       this.characterSet,
     );
     if (parameterCount > 0xffff) {
-      throw new MySqlError('Prepared statement exceeds the protocol parameter limit', { code: 1390, sqlState: 'HY000' });
+      throw new MySqlError('Prepared statement exceeds the protocol parameter limit', { code: 'ER_PS_MANY_PARAM' });
     }
     const parameterDefinitions: ColumnDefinitionOptions[] = Array.from({ length: parameterCount }, (_, index) => ({
       name: `?${index + 1}`,
@@ -915,7 +960,7 @@ export class MySqlConnection {
     }));
     const columns: readonly ColumnDefinitionOptions[] = description.columns ?? [];
     if (columns.length > 0xffff) {
-      throw new MySqlError('Prepared statement exceeds the protocol column limit', { code: 1117, sqlState: 'HY000' });
+      throw new MySqlError('Prepared statement exceeds the protocol column limit', { code: 'ER_TOO_MANY_FIELDS' });
     }
     const id = this.allocateStatementId();
     this.pendingLongDataErrors.delete(id);
@@ -942,24 +987,25 @@ export class MySqlConnection {
     if (hasCapability(this.clientCapabilities, MySqlCapability.OptionalResultsetMetadata)) {
       response.writeUInt8(MySqlResultsetMetadata.Full);
     }
-    await this.channel.writePacket(response.toBuffer());
+    await this.channel.queuePacket(response.toBuffer());
     for (const parameter of parameterDefinitions) {
-      await this.channel.writePacket(encodeColumnDefinition(parameter, this.characterSet));
+      await this.channel.queuePacket(encodeColumnDefinition(parameter, this.characterSet));
     }
     if (parameterDefinitions.length > 0 && !hasCapability(this.clientCapabilities, MySqlCapability.DeprecateEof)) {
-      await this.channel.writePacket(encodeEofPacket(this.context.statusFlags));
+      await this.channel.queuePacket(encodeEofPacket(this.context.statusFlags));
     }
     for (const column of columns) {
-      await this.channel.writePacket(encodeColumnDefinition(column, this.characterSet));
+      await this.channel.queuePacket(encodeColumnDefinition(column, this.characterSet));
     }
     if (columns.length > 0 && !hasCapability(this.clientCapabilities, MySqlCapability.DeprecateEof)) {
-      await this.channel.writePacket(encodeEofPacket(this.context.statusFlags));
+      await this.channel.queuePacket(encodeEofPacket(this.context.statusFlags));
     }
+    await this.channel.flushPackets();
   }
 
   private allocateStatementId(): number {
     if (this.preparedStatements.size >= 0xffff_ffff) {
-      throw new MySqlError('All prepared statement identifiers are in use', { code: 1461, sqlState: '42000' });
+      throw new MySqlError('All prepared statement identifiers are in use', { code: 'ER_MAX_PREPARED_STMT_COUNT_REACHED' });
     }
     const firstId = this.nextStatementId;
     do {
@@ -969,7 +1015,7 @@ export class MySqlConnection {
         return id;
       }
     } while (this.nextStatementId !== firstId);
-    throw new MySqlError('All prepared statement identifiers are in use', { code: 1461, sqlState: '42000' });
+    throw new MySqlError('All prepared statement identifiers are in use', { code: 'ER_MAX_PREPARED_STMT_COUNT_REACHED' });
   }
 
   private async handleStatementExecute(body: Buffer): Promise<void> {
@@ -983,7 +1029,7 @@ export class MySqlConnection {
     }
     const statement = this.preparedStatements.get(statementId);
     if (statement === undefined) {
-      throw pendingLongDataError ?? new MySqlError(`Unknown prepared statement ${statementId}`, { code: 1243, sqlState: 'HY000' });
+      throw pendingLongDataError ?? new MySqlError(`Unknown prepared statement ${statementId}`, { code: 'ER_UNKNOWN_STMT_HANDLER' });
     }
     if (pendingLongDataError !== undefined) {
       this.clearStatementLongData(statement);
@@ -997,7 +1043,7 @@ export class MySqlConnection {
         statement.parameterCount,
         statement.parameterTypes,
         longDataIndexes,
-        this.options.maxMessageBytes ?? 64 * 1024 * 1024,
+        this.options.maxMessageBytes ?? defaultMaximumMessageBytes,
         this.characterSet,
         hasCapability(this.clientCapabilities, MySqlCapability.QueryAttributes),
         statement.parameterMetadata,
@@ -1012,7 +1058,7 @@ export class MySqlConnection {
     const cursorType = decoded.flags & 0x07;
     if ((decoded.flags & ~0x09) !== 0 || (cursorType !== 0 && cursorType !== MySqlCursorType.ReadOnly)) {
       this.clearStatementLongData(statement);
-      throw new MySqlError('Unsupported prepared statement cursor type', { code: 1235, sqlState: '42000' });
+      throw new MySqlError('Unsupported prepared statement cursor type', { code: 'ER_NOT_SUPPORTED_YET' });
     }
     if (decoded.iterationCount !== 1) {
       this.clearStatementLongData(statement);
@@ -1030,7 +1076,7 @@ export class MySqlConnection {
       const parameterType = decoded.parameterTypes[index]?.type;
       if (parameterType === undefined || parameterType < MySqlColumnType.TinyBlob || parameterType > MySqlColumnType.String) {
         this.clearStatementLongData(statement);
-        throw new MySqlError('Incorrect arguments to mysqld_stmt_execute', { code: 1210, sqlState: 'HY000' });
+        throw new MySqlError('Incorrect arguments to mysqld_stmt_execute', { code: 'ER_WRONG_ARGUMENTS' });
       }
       const value = Buffer.concat(longData.chunks, longData.length);
       parameters[index] = parameterType === MySqlColumnType.VarString || parameterType === MySqlColumnType.String
@@ -1063,20 +1109,25 @@ export class MySqlConnection {
     const rowLimit = body.readUInt32LE(4);
     const statement = this.preparedStatements.get(statementId);
     if (statement === undefined) {
-      throw new MySqlError(`Unknown prepared statement ${statementId}`, { code: 1243, sqlState: 'HY000' });
+      throw new MySqlError(`Unknown prepared statement ${statementId}`, { code: 'ER_UNKNOWN_STMT_HANDLER' });
     }
     const cursor = statement.cursor;
     if (cursor === undefined) {
-      throw new MySqlError('Prepared statement cursor is not open', { code: 1325, sqlState: '24000' });
+      throw new MySqlError('Prepared statement cursor is not open', { code: 'ER_SP_CURSOR_ALREADY_OPEN' });
     }
 
     let lastRowSent = false;
+    const { signal } = cursor.controller;
+    const throwIfInterrupted = (): void => {
+      if (!signal.aborted) return;
+      throw signal.reason instanceof MySqlError ? signal.reason : new MySqlError('Query execution was interrupted', { code: 'ER_QUERY_INTERRUPTED' });
+    };
+    this.activeAbort = cursor.controller;
     try {
       for (let index = 0; index < rowLimit; index += 1) {
-        if (cursor.controller.signal.aborted) {
-          throw new MySqlError('Prepared statement cursor was interrupted', { code: 1317, sqlState: '70100' });
-        }
+        throwIfInterrupted();
         const next = await cursor.iterator.next();
+        throwIfInterrupted();
         if (next.done) {
           lastRowSent = true;
           break;
@@ -1084,7 +1135,8 @@ export class MySqlConnection {
         if (next.value.length !== cursor.columns.length) {
           throw new MySqlProtocolError('Query result row does not match its column description');
         }
-        await this.channel.writePacket(encodeBinaryRow(next.value, cursor.columns, this.characterSet));
+        const sent = this.channel.queuePacket(encodeBinaryRow(next.value, cursor.columns, this.characterSet));
+        if (sent !== undefined) await sent;
       }
       const statusFlags = (cursor.statusFlags & ~(MySqlServerStatus.CursorExists | MySqlServerStatus.LastRowSent | MySqlServerStatus.MoreResultsExists)) |
         (lastRowSent ? MySqlServerStatus.LastRowSent : MySqlServerStatus.CursorExists);
@@ -1095,18 +1147,19 @@ export class MySqlConnection {
       if (this.context !== undefined) this.context.statusFlags = statusFlags;
       if (lastRowSent) {
         statement.cursor = undefined;
-        if (this.activeAbort === cursor.controller) this.activeAbort = undefined;
       }
     } catch (cause) {
       await this.closeStatementCursor(statement);
-      throw cause;
+      throw signal.aborted && signal.reason instanceof MySqlError ? signal.reason : cause;
+    } finally {
+      if (this.activeAbort === cursor.controller) this.activeAbort = undefined;
     }
   }
 
   private handleStatementLongData(body: Buffer): void {
     if (body.length < 6) {
       const statementId = body.length >= 4 ? body.readUInt32LE(0) : undefined;
-      this.recordLongDataError(statementId, new MySqlError('COM_STMT_SEND_LONG_DATA has an invalid payload length', { code: 1210, sqlState: 'HY000' }));
+      this.recordLongDataError(statementId, new MySqlError('COM_STMT_SEND_LONG_DATA has an invalid payload length', { code: 'ER_WRONG_ARGUMENTS' }));
       return;
     }
     const statementId = body.readUInt32LE(0);
@@ -1119,14 +1172,15 @@ export class MySqlConnection {
       return;
     }
     if (parameterId >= statement.parameterCount) {
-      this.recordLongDataError(statementId, new MySqlError('Long data parameter index exceeds the prepared statement parameter count', { code: 1210, sqlState: 'HY000' }));
+      this.recordLongDataError(statementId, new MySqlError('Long data parameter index exceeds the prepared statement parameter count', { code: 'ER_WRONG_ARGUMENTS' }));
       return;
     }
-    const data = body.subarray(6);
+    // Copied, because a small part would otherwise keep the whole block it arrived in.
+    const data = Buffer.from(body.subarray(6));
     const longData = statement.longData.get(parameterId) ?? { chunks: [], length: 0 };
-    const maxLongDataBytes = this.options.maxLongDataBytes ?? this.options.maxMessageBytes ?? 64 * 1024 * 1024;
+    const maxLongDataBytes = this.options.maxLongDataBytes ?? this.options.maxMessageBytes ?? defaultMaximumMessageBytes;
     if (this.pendingLongDataBytes + data.length > maxLongDataBytes) {
-      this.recordLongDataError(statementId, new MySqlError('Staged prepared statement data exceeds maxLongDataBytes', { code: 1153, sqlState: '08S01', fatal: true }));
+      this.recordLongDataError(statementId, new MySqlError('Staged prepared statement data exceeds maxLongDataBytes', { code: 'ER_NET_PACKET_TOO_LARGE', fatal: true }));
       return;
     }
     if (data.length > 0) {
@@ -1162,7 +1216,7 @@ export class MySqlConnection {
     const statementId = body.readUInt32LE(0);
     const statement = this.preparedStatements.get(statementId);
     if (statement === undefined) {
-      throw new MySqlError('Unknown prepared statement', { code: 1243, sqlState: 'HY000' });
+      throw new MySqlError('Unknown prepared statement', { code: 'ER_UNKNOWN_STMT_HANDLER' });
     }
     await this.closeStatementCursor(statement);
     this.clearStatementLongData(statement);
@@ -1212,7 +1266,7 @@ export class MySqlConnection {
         hasCapability(this.clientCapabilities, MySqlCapability.MultiStatements) ||
         this.multiStatementsEnabled;
     if (results.length > 1 && !clientHandlesMultipleResults) {
-      throw new MySqlError('Client did not negotiate multiple result sets', { code: 1235, sqlState: '42000' });
+      throw new MySqlError('Client did not negotiate multiple result sets', { code: 'ER_NOT_SUPPORTED_YET' });
     }
     let outputCharacterSet = initialCharacterSet;
     const finalCharacterSet = this.characterSet;
@@ -1227,12 +1281,12 @@ export class MySqlConnection {
         this.characterSet = outputCharacterSet;
         const columns = result.columns ?? [];
         if (columns.length > 0xffff) {
-          throw new MySqlError('Query result exceeds the protocol column limit', { code: 1117, sqlState: 'HY000' });
+          throw new MySqlError('Query result exceeds the protocol column limit', { code: 'ER_TOO_MANY_FIELDS' });
         }
         const metadataAvailable = !hasCapability(this.clientCapabilities, MySqlCapability.OptionalResultsetMetadata) ||
           result.metadataAvailable !== false;
         if (binary && !metadataAvailable) {
-          throw new MySqlError('Prepared results require full column metadata', { code: 1235, sqlState: '42000' });
+          throw new MySqlError('Prepared results require full column metadata', { code: 'ER_NOT_SUPPORTED_YET' });
         }
         const statusFlags = ((result.statusFlags ?? this.context?.statusFlags ?? MySqlServerStatus.AutoCommit) &
           ~(MySqlServerStatus.MoreResultsExists | MySqlServerStatus.SessionStateChanged)) |
@@ -1272,11 +1326,11 @@ export class MySqlConnection {
         await this.channel.writePacket(resultsetHeader.toBuffer());
         if (metadataAvailable) {
           for (const column of columns) {
-            await this.channel.writePacket(encodeColumnDefinition(column, this.characterSet));
+            await this.channel.queuePacket(encodeColumnDefinition(column, this.characterSet));
           }
         }
         if (!hasCapability(this.clientCapabilities, MySqlCapability.DeprecateEof)) {
-          await this.channel.writePacket(encodeEofPacket(statusFlags, result.warningCount ?? 0));
+          await this.channel.queuePacket(encodeEofPacket(statusFlags, result.warningCount ?? 0));
         }
         if (cursorRequest !== undefined && results.length === 1) {
           const rows = result.rows ?? [];
@@ -1301,16 +1355,7 @@ export class MySqlConnection {
           if (this.context !== undefined) this.context.statusFlags = cursorStatusFlags;
           return;
         }
-        const rows = result.rows ?? [];
-        for await (const row of rows) {
-          if (row.length !== columns.length) {
-            throw new MySqlProtocolError('Query result row does not match its column description');
-          }
-          const encoded = binary
-            ? encodeBinaryRow(row, columns, this.characterSet)
-            : encodeTextRow(row, this.characterSet, columns);
-          await this.channel.writePacket(encoded);
-        }
+        await this.sendRows(result.rows ?? [], columns, binary);
         const terminator = hasCapability(this.clientCapabilities, MySqlCapability.DeprecateEof)
           ? encodeOkPacket({
               statusFlags,
@@ -1318,11 +1363,41 @@ export class MySqlConnection {
               ...(sessionState === undefined ? {} : { sessionState }),
             }, this.clientCapabilities, 0xfe, this.characterSet)
           : encodeEofPacket(statusFlags, result.warningCount ?? 0);
-        await this.channel.writePacket(terminator);
+        await this.channel.queuePacket(terminator);
+        await this.channel.flushPackets();
         if (this.context !== undefined) this.context.statusFlags = statusFlags;
       }
     } finally {
       this.characterSet = finalCharacterSet;
+    }
+  }
+
+  /** Sends rows in blocks. Waits only when a block is on its way, or for a source that delivers rows over time. */
+  private async sendRows(
+    rows: readonly MySqlQueryRow[] | AsyncIterable<MySqlQueryRow>,
+    columns: readonly ColumnDefinitionOptions[],
+    binary: boolean,
+  ): Promise<void> {
+    const signal = this.activeAbort?.signal;
+    const send = (row: MySqlQueryRow): Promise<void> | undefined => {
+      if (signal?.aborted === true) throw signal.reason;
+      if (row.length !== columns.length) {
+        throw new MySqlProtocolError('Query result row does not match its column description');
+      }
+      return this.channel.queuePacket(binary
+        ? encodeBinaryRow(row, columns, this.characterSet)
+        : encodeTextRow(row, this.characterSet, columns));
+    };
+    if (Array.isArray(rows)) {
+      for (const row of rows as readonly MySqlQueryRow[]) {
+        const sent = send(row);
+        if (sent !== undefined) await sent;
+      }
+      return;
+    }
+    for await (const row of rows as AsyncIterable<MySqlQueryRow>) {
+      const sent = send(row);
+      if (sent !== undefined) await sent;
     }
   }
 
@@ -1352,7 +1427,7 @@ export class MySqlConnection {
   private async sendError(cause: Error): Promise<void> {
     const error = cause instanceof MySqlError
       ? cause
-      : new MySqlError(cause.message || 'Internal MySQL protocol server error', { cause });
+      : new MySqlError('Internal server error', { cause });
     await this.channel.writePacket(encodeErrorPacket(error, this.clientCapabilities, this.characterSet));
   }
 
@@ -1401,6 +1476,10 @@ export class MySqlConnection {
   }
 }
 
+function unknownCommand(command: number | undefined): MySqlError {
+  return new MySqlError(`Unknown command ${command ?? -1}`, { code: 'ER_UNKNOWN_COM_ERROR' });
+}
+
 function countPlaceholders(sql: string, serverVersion: string, characterSet: number): number {
   const mariaDb = isMariaDbServerVersion(serverVersion);
   const serverVersionId = getSqlServerVersionId(serverVersion, mariaDb);
@@ -1431,7 +1510,7 @@ function countPlaceholders(sql: string, serverVersion: string, characterSet: num
           ? sql.indexOf('*/', index + 2)
           : findExecutableCommentEnd(sql, executableBodyStart, noBackslashEscapes, ansiQuotes, characterSet);
         if (commentEnd < 0 || commentEnd >= end) {
-          throw new MySqlError('Prepared statement contains an unterminated comment', { code: 1064, sqlState: '42000' });
+          throw new MySqlError('Prepared statement contains an unterminated comment', { code: 'ER_PARSE_ERROR' });
         }
         if (executableBodyStart !== undefined) {
           count += countRange(executableBodyStart, commentEnd, noBackslashEscapes, ansiQuotes);
@@ -1449,7 +1528,7 @@ function countPlaceholders(sql: string, serverVersion: string, characterSet: num
       }
     }
     if (quote !== undefined) {
-      throw new MySqlError('Prepared statement contains an unterminated quote', { code: 1064, sqlState: '42000' });
+      throw new MySqlError('Prepared statement contains an unterminated quote', { code: 'ER_PARSE_ERROR' });
     }
     return count;
   };
@@ -1468,12 +1547,12 @@ function countPlaceholders(sql: string, serverVersion: string, characterSet: num
   }
   const count = counts[0];
   if (count === undefined) {
-    throw errors[0] ?? new MySqlError('Unable to count prepared statement parameters', { code: 1064, sqlState: '42000' });
+    throw errors[0] ?? new MySqlError('Unable to count prepared statement parameters', { code: 'ER_PARSE_ERROR' });
   }
   if (counts.length !== 4 || counts.some((candidate) => candidate !== count)) {
     throw new MySqlError(
       'Prepared statement parameter count depends on sql_mode; return parameterTypes from describe for this SQL',
-      { code: 1295, sqlState: 'HY000' },
+      { code: 'ER_UNSUPPORTED_PS' },
     );
   }
   return count;
@@ -1633,6 +1712,10 @@ function toAsyncIterable(rows: readonly MySqlQueryRow[] | AsyncIterable<MySqlQue
     })();
   }
   return rows as AsyncIterable<MySqlQueryRow>;
+}
+
+function isEmptyPasswordResponse(response: Buffer): boolean {
+  return response.length === 0 || (response.length === 1 && response[0] === 0);
 }
 
 function constantTimeBufferEqual(expected: Uint8Array, received: Uint8Array): boolean {

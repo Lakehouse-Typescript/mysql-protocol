@@ -6,6 +6,8 @@ set. The returned stream is an async iterator of decoded events.
 ## Start from a file position
 
 ```ts
+import { decodeBinlogRows } from 'mysql-protocol/replication';
+
 const stream = await client.startBinlogReplication({
   serverId: 9001,
   fileName: 'mysql-bin.000001',
@@ -17,11 +19,14 @@ for await (const event of stream) {
     console.log(event.query.schema, event.query.query);
   }
 
-  if (event.rows !== undefined) {
-    console.log(event.rows.tableMap, event.rows.rowData);
+  for (const { type, table, before, after } of decodeBinlogRows(event)) {
+    console.log(type, table, before, after);
   }
 }
 ```
+
+`decodeBinlogRows()` needs the names of the columns, which MySQL does not log by
+default; see [Read row changes](#read-row-changes).
 
 Choose a `serverId` that is unique among replication clients connected to the
 source. Provide the source's current binlog filename and position to resume
@@ -52,6 +57,36 @@ MySQL 8.3 and later accept tagged GTID entries. MySQL 8.3 supports tags up to
 8 characters; MySQL 8.4 and later support tags up to 32 characters. For older
 MySQL versions, MariaDB, or an unrecognized server version, the client sends
 the untagged entries from the supplied GTID set.
+
+## Read row changes
+
+`decodeBinlogRows(event)` returns the rows that an event inserted, updated, or
+deleted. Each change has a `type`, a `schema`, and a `table`, with the row in
+`before`, `after`, or both. Rows are objects with the same values as those of
+`client.queryRows()`, and `decoders` changes them in the same way. Other events
+give an empty array, and a compressed transaction gives the changes of all its
+events.
+
+By default, MySQL logs no column names. Either set `binlog_row_metadata = FULL` on
+the server, or describe the table yourself:
+
+```ts
+const changes = decodeBinlogRows(event, {
+  describeTable: (schema, table) => table === 'users'
+    ? ['id', 'name', { name: 'role', labels: ['reader', 'editor'] }]
+    : undefined,
+});
+```
+
+List every column in the order of the table's definition. `labels` are the values
+of an `ENUM` or `SET` column; without them, such a column gives its number. MySQL
+5.7 also does not log which integers are `unsigned` and which `characterSet` a text
+column has, so describe these too: text of an unknown character set stays a
+`Buffer`.
+
+`TIMESTAMP` values are text in UTC, because the log has no session time zone. With
+`binlog_row_image = MINIMAL`, rows contain only the logged columns. Partial JSON
+updates (`binlog_row_value_options = PARTIAL_JSON`) are not supported.
 
 ## Event data
 

@@ -1,9 +1,9 @@
-import { randomBytes, generateKeyPairSync } from 'node:crypto';
+import { generateKeyPair, randomBytes } from 'node:crypto';
 import { createServer, type AddressInfo, type Server, type Socket } from 'node:net';
 import { createSecureContext, type SecureContext } from 'node:tls';
 import { performance } from 'node:perf_hooks';
-import { debuglog } from 'node:util';
-import { MySqlConnection } from './connection.js';
+import { debuglog, promisify } from 'node:util';
+import { type AuthenticationKeys, endConnection, MySqlConnection } from './connection.js';
 import {
   getDefaultMaximumBufferedBytes,
   getMinimumCompressedBufferedBytes,
@@ -11,18 +11,21 @@ import {
   MYSQL_MAX_PACKET_PAYLOAD,
   MYSQL_SOCKET_READ_AHEAD_HEADROOM_BYTES,
 } from './protocol/packet.js';
+import { MySqlError } from './errors.js';
 import { isSupportedMySqlCharacterSet } from './protocol/charset.js';
+import { encodeErrorPacket } from './protocol/messages.js';
 import type { MySqlProtocolServerOptions, MySqlSessionContext } from './types.js';
 
 const serverDebug = debuglog('mysql-protocol:server');
 
+/** Accepts MySQL clients and passes their SQL to your `execute` function. */
 export class MySqlProtocolServer {
   private readonly server: Server;
   private readonly sockets = new Set<Socket>();
   private readonly connectionTasks = new Set<Promise<void>>();
+  private readonly connections = new Map<number, MySqlConnection>();
   private readonly secureContext: SecureContext | undefined;
-  private readonly authenticationPrivateKey: string;
-  private readonly authenticationPublicKey: Buffer;
+  private authenticationKeys: Promise<AuthenticationKeys> | undefined;
   private readonly startedAt = performance.now();
   private executedQueries = 0n;
   private readonly serverId = randomBytes(4).readUInt32LE(0) || 1;
@@ -34,20 +37,15 @@ export class MySqlProtocolServer {
   constructor(private readonly options: MySqlProtocolServerOptions) {
     validateOptions(options);
     this.secureContext = options.tls === undefined ? undefined : createSecureContext(options.tls);
-    const keys = generateKeyPairSync('rsa', {
-      modulusLength: 2048,
-      publicKeyEncoding: { type: 'spki', format: 'pem' },
-      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
-    });
-    this.authenticationPrivateKey = keys.privateKey;
-    this.authenticationPublicKey = Buffer.from(keys.publicKey, 'utf8');
     this.server = createServer((socket) => this.accept(socket));
   }
 
+  /** Where the server listens, or `null` when it does not. */
   address(): AddressInfo | string | null {
     return this.server.address();
   }
 
+  /** Starts listening and resolves with the address. */
   listen(): Promise<AddressInfo | string | null> {
     if (this.closed) {
       return Promise.reject(new Error('MySQL protocol server has been closed'));
@@ -67,6 +65,8 @@ export class MySqlProtocolServer {
       const onListening = (): void => {
         this.server.off('error', onError);
         this.listenPromise = undefined;
+        // Later errors concern single connections, for example when the process has no file descriptor left for one.
+        this.server.on('error', (error) => this.reportError(error));
         serverDebug('listening on %j', this.server.address());
         resolve(this.server.address());
       };
@@ -77,6 +77,12 @@ export class MySqlProtocolServer {
     return this.listenPromise;
   }
 
+  /** Same as `close()`, for `await using`. */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
+  }
+
+  /** Stops listening, disconnects every client, and waits for running handlers. */
   close(): Promise<void> {
     if (this.closePromise !== undefined) {
       return this.closePromise;
@@ -106,30 +112,49 @@ export class MySqlProtocolServer {
   }
 
   private accept(socket: Socket): void {
+    // A client can reset its connection at any moment, also while nothing reads from it. Without a listener, that error would
+    // end the process.
+    socket.on('error', (error) => serverDebug('socket error: %s', error.message));
     if (this.closed) {
       socket.destroy();
       return;
     }
     socket.setNoDelay(true);
+    const { maxConnections = 0 } = this.options;
+    if (maxConnections > 0 && this.sockets.size >= maxConnections) {
+      this.refuse(socket);
+      return;
+    }
     this.sockets.add(socket);
     socket.once('close', () => this.sockets.delete(socket));
     const connection = new MySqlConnection(socket, this.options, {
       secureContext: this.secureContext,
-      authenticationPrivateKey: this.authenticationPrivateKey,
-      authenticationPublicKey: this.authenticationPublicKey,
+      getAuthenticationKeys: () => this.authenticationKeys ??= createAuthenticationKeys(),
       nextConnectionId: () => this.allocateConnectionId(),
       getStatistics: () => this.getStatistics(),
       recordQuery: () => {
         this.executedQueries += 1n;
       },
       reportError: (error, context) => this.reportError(error, context),
+      killQuery: (connectionId, user) => this.connections.get(connectionId)?.killQuery(user) ?? false,
     });
+    this.connections.set(connection.connectionId, connection);
     const task = connection.run().catch((cause: unknown) => {
       this.reportError(cause instanceof Error ? cause : new Error(String(cause)));
       socket.destroy();
     });
     this.connectionTasks.add(task);
-    void task.then(() => this.connectionTasks.delete(task));
+    void task.then(() => {
+      this.connectionTasks.delete(task);
+      this.connections.delete(connection.connectionId);
+    });
+  }
+
+  /** Tells a client that the limit is reached, which MySQL does with an error in place of the greeting. */
+  private refuse(socket: Socket): void {
+    const refusal = encodeErrorPacket(new MySqlError('Too many connections', { code: 'ER_CON_COUNT_ERROR' }), 0);
+    socket.write(Buffer.concat([Buffer.from([refusal.length, 0, 0, 0]), refusal]));
+    endConnection(socket);
   }
 
   private allocateConnectionId(): number {
@@ -156,8 +181,28 @@ export class MySqlProtocolServer {
   }
 }
 
+/**
+ * Creates a server that speaks the MySQL protocol. Call `listen()` to start it.
+ *
+ * @example
+ * const server = createMySqlProtocolServer({
+ *   authentication: { mode: 'trust' },
+ *   execute: () => ({ columns: [{ name: 'answer', type: MySqlColumnType.Long }], rows: [[42]] }),
+ * });
+ * await server.listen();
+ */
 export function createMySqlProtocolServer(options: MySqlProtocolServerOptions): MySqlProtocolServer {
   return new MySqlProtocolServer(options);
+}
+
+/** Creates the key pair with which clients encrypt a password on a plain connection. This can take a second, so only when needed. */
+async function createAuthenticationKeys(): Promise<AuthenticationKeys> {
+  const { privateKey, publicKey } = await promisify(generateKeyPair)('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  return { privateKey, publicKey: Buffer.from(publicKey, 'utf8') };
 }
 
 function validateOptions(options: MySqlProtocolServerOptions): void {
@@ -241,6 +286,12 @@ function validateOptions(options: MySqlProtocolServerOptions): void {
     throw new RangeError(compressionEnabled
       ? `maxBufferedBytes must be at least ${minimumBufferedBytes} bytes to fit retained decompressed data, one maximum decompressed frame, and stream read-ahead headroom`
       : 'maxBufferedBytes must fit one maximum-size packet frame plus stream read-ahead headroom');
+  }
+  if (options.connectionTimeoutMs !== undefined && (!Number.isSafeInteger(options.connectionTimeoutMs) || options.connectionTimeoutMs < 0 || options.connectionTimeoutMs > 0x7fff_ffff)) {
+    throw new RangeError('connectionTimeoutMs must be between 0 and 2147483647');
+  }
+  if (options.maxConnections !== undefined && (!Number.isSafeInteger(options.maxConnections) || options.maxConnections < 0)) {
+    throw new RangeError('maxConnections must be a non-negative safe integer');
   }
   if (options.serverVersion !== undefined && typeof options.serverVersion !== 'string') {
     throw new TypeError('serverVersion must be a string');

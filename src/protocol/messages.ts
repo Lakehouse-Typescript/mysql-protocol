@@ -3,11 +3,13 @@ import { BufferReader, BufferWriter } from './codec.js';
 import { hasCapability, MySqlCapability } from './capabilities.js';
 import {
   decodeMySqlString,
+  decodeMySqlStringLossy,
   encodeMySqlString,
+  encodeMySqlStringLossy,
   getMySqlBinaryCollationId,
   getMySqlCharacterEncoding,
   MYSQL_BINARY_COLLATION_ID,
-  MYSQL_UTF8MB4_BINARY_COLLATION_ID,
+  toSessionJson,
 } from './charset.js';
 
 export enum MySqlCommand {
@@ -219,7 +221,9 @@ export interface ColumnDefinition {
   readonly decimals: number;
 }
 
-export interface ColumnDefinitionOptions extends Partial<ColumnDefinition> {
+type OptionalFields<T> = { readonly [Key in keyof T]?: T[Key] | undefined };
+
+export interface ColumnDefinitionOptions extends OptionalFields<Omit<ColumnDefinition, 'name'>> {
   readonly name: string;
 }
 
@@ -587,15 +591,14 @@ export function encodeOkPacket(
   } else if (hasCapability(capabilities, MySqlCapability.Transactions)) {
     writer.writeUInt16LE(statusFlags);
   }
-  const info = encodeMySqlString(packet.info ?? '', characterSet);
-  if (tracksSessionState) {
+  const info = encodeMySqlStringLossy(packet.info ?? '', characterSet);
+  const sessionStateChanged = tracksSessionState && (statusFlags & MySqlServerStatus.SessionStateChanged) !== 0;
+  // MySQL sends the length of the text to every client, although its manual describes text up to the end of the packet.
+  if (tracksSessionState || info.length > 0) {
     writer.writeLengthEncodedBytes(info);
-    const sessionStateChanged = (statusFlags & MySqlServerStatus.SessionStateChanged) !== 0;
-    if (sessionStateChanged) {
-      writer.writeLengthEncodedBytes(packet.sessionState ?? Buffer.alloc(0));
-    }
-  } else {
-    writer.writeBytes(info);
+  }
+  if (sessionStateChanged) {
+    writer.writeLengthEncodedBytes(packet.sessionState ?? Buffer.alloc(0));
   }
   return writer.toBuffer();
 }
@@ -623,27 +626,26 @@ export function decodeOkPacket(payload: Buffer, capabilities = 0, characterSet =
   } else if (hasCapability(capabilities, MySqlCapability.Transactions)) {
     statusFlags = reader.readUInt16LE();
   }
-  let info: string;
+  let info = '';
   let sessionState: Buffer | undefined;
   if (tracksSessionState) {
     const sessionStateChanged = (statusFlags & MySqlServerStatus.SessionStateChanged) !== 0;
-    info = '';
     if (sessionStateChanged || reader.remaining > 0) {
       const infoBytes = reader.readLengthEncodedBytes(reader.remaining);
       if (infoBytes === null) {
         throw new MySqlProtocolError('OK packet info cannot be NULL');
       }
-      info = decodeMySqlString(infoBytes, characterSet);
+      info = decodeMySqlStringLossy(infoBytes, characterSet);
     }
     if (sessionStateChanged) {
-      sessionState = reader.readLengthEncodedBytes(reader.remaining) ?? undefined;
-      if (sessionState === undefined) {
+      const state = reader.readLengthEncodedBytes(reader.remaining);
+      if (state === null) {
         throw new MySqlProtocolError('OK packet session state cannot be NULL');
       }
+      sessionState = Buffer.from(state);
     }
   } else {
-    const infoBytes = reader.readRemaining();
-    info = decodeMySqlString(infoBytes, characterSet);
+    info = decodeMySqlStringLossy(readOkInfo(reader.readRemaining()), characterSet);
   }
   reader.assertDone();
   return {
@@ -654,6 +656,18 @@ export function decodeOkPacket(payload: Buffer, capabilities = 0, characterSet =
     info,
     ...(sessionState === undefined ? {} : { sessionState }),
   };
+}
+
+/** Servers put the length before the text, but the manual describes text up to the end of the packet: accept both. */
+function readOkInfo(bytes: Buffer): Buffer {
+  try {
+    const reader = new BufferReader(bytes);
+    const info = reader.readLengthEncodedBytes(reader.remaining);
+    if (info !== null && reader.remaining === 0) return info;
+  } catch {
+    // Not a length, so the text starts at once.
+  }
+  return bytes;
 }
 
 export function encodeEofPacket(statusFlags: number, warningCount = 0): Buffer {
@@ -677,12 +691,12 @@ export function decodeEofPacket(payload: Buffer): { readonly statusFlags: number
 }
 
 export function encodeErrorPacket(error: MySqlError, capabilities = 0, characterSet = 45): Buffer {
-  const writer = new BufferWriter().writeUInt8(0xff).writeUInt16LE(error.code);
+  const writer = new BufferWriter().writeUInt8(0xff).writeUInt16LE(error.errno);
   if (hasCapability(capabilities, MySqlCapability.Protocol41)) {
     const state = error.sqlState.padEnd(5, '0').slice(0, 5);
     writer.writeUInt8(0x23).writeBytes(Buffer.from(state, 'ascii'));
   }
-  writer.writeBytes(encodeMySqlString(error.message, characterSet));
+  writer.writeBytes(encodeMySqlStringLossy(error.message, characterSet));
   return writer.toBuffer();
 }
 
@@ -691,7 +705,7 @@ export function decodeErrorPacket(payload: Buffer, characterSet = 45, capabiliti
   if (reader.readUInt8() !== 0xff) {
     throw new MySqlProtocolError('Packet is not an error packet');
   }
-  const code = reader.readUInt16LE();
+  const errno = reader.readUInt16LE();
   let sqlState = 'HY000';
   if (capabilities === undefined && reader.remaining >= 6 && payload[3] === 0x23) {
     reader.readUInt8();
@@ -702,8 +716,8 @@ export function decodeErrorPacket(payload: Buffer, characterSet = 45, capabiliti
     }
     sqlState = reader.readBytes(5).toString('ascii');
   }
-  return new MySqlError(decodeMySqlString(reader.readRemaining(), characterSet), {
-    code,
+  return new MySqlError(decodeMySqlStringLossy(reader.readRemaining(), characterSet), {
+    errno,
     sqlState,
     fatal: sqlState.startsWith('08'),
   });
@@ -741,7 +755,7 @@ export function encodeColumnDefinition(column: ColumnDefinitionOptions, characte
     .writeUInt32LE(column.columnLength ?? 1024)
     .writeUInt8(column.type ?? MySqlColumnType.VarString)
     .writeUInt16LE(column.flags ?? 0)
-    .writeUInt8(column.decimals ?? 0)
+    .writeUInt8(column.decimals ?? (type === MySqlColumnType.Float || type === MySqlColumnType.Double ? 31 : 0))
     .writeUInt16LE(0);
   return writer.toBuffer();
 }
@@ -760,10 +774,11 @@ export function encodeFieldListColumnDefinition(
 ): Buffer {
   let defaultBytes: Uint8Array | null;
   if (typeof defaultValue === 'string') {
-    const valueCharacterSet = column.characterSet === undefined || column.characterSet === MYSQL_BINARY_COLLATION_ID
-      ? column.type === MySqlColumnType.Json ? MYSQL_UTF8MB4_BINARY_COLLATION_ID : characterSet
-      : column.characterSet;
-    defaultBytes = encodeMySqlString(defaultValue, valueCharacterSet);
+    const isSessionText = column.characterSet === undefined || column.characterSet === MYSQL_BINARY_COLLATION_ID;
+    defaultBytes = encodeMySqlString(
+      isSessionText && column.type === MySqlColumnType.Json ? toSessionJson(defaultValue, characterSet) : defaultValue,
+      isSessionText ? characterSet : column.characterSet,
+    );
   } else {
     defaultBytes = defaultValue;
   }
@@ -802,10 +817,17 @@ function decodeColumnDefinitionFields(reader: BufferReader, characterSet: number
   return { catalog, schema, table, originalTable, name, originalName, characterSet: columnSet, columnLength, type, flags, decimals };
 }
 
+/** Prepares a value returned by a server handler for either row format. */
+export function toWireValue(value: string | number | bigint | boolean | Date | Uint8Array | null): string | number | bigint | Date | Buffer | null {
+  if (typeof value === 'boolean') return value ? 1 : 0;
+  if (value instanceof Uint8Array) return Buffer.isBuffer(value) ? value : Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+  return value;
+}
+
 export function encodeTextRow(
-  values: readonly (string | number | bigint | Date | Buffer | null)[],
+  values: readonly (string | number | bigint | boolean | Date | Uint8Array | null)[],
   characterSet = 45,
-  columns?: readonly Pick<ColumnDefinitionOptions, 'characterSet' | 'type'>[],
+  columns?: readonly (Pick<ColumnDefinitionOptions, 'characterSet' | 'type'> & { readonly name?: string })[],
 ): Buffer {
   if (columns !== undefined && columns.length !== values.length) {
     throw new MySqlProtocolError('Text row column metadata does not match its values');
@@ -815,16 +837,27 @@ export function encodeTextRow(
     const value = values[index];
     if (value === null) {
       writer.writeUInt8(0xfb);
-    } else if (Buffer.isBuffer(value)) {
+    } else if (value instanceof Uint8Array) {
       writer.writeLengthEncodedBytes(value);
+    } else if (typeof value === 'number' || typeof value === 'bigint') {
+      writer.writeLengthEncodedUtf8(String(value));
+    } else if (typeof value === 'boolean') {
+      writer.writeLengthEncodedUtf8(value ? '1' : '0');
     } else {
       const column = columns?.[index];
-      const type = column?.type;
-      const text = value instanceof Date ? formatTextDate(value, type) : String(value);
-      const valueCharacterSet = column?.characterSet === undefined || column.characterSet === MYSQL_BINARY_COLLATION_ID
-        ? column?.type === MySqlColumnType.Json ? MYSQL_UTF8MB4_BINARY_COLLATION_ID : characterSet
-        : column.characterSet;
-      writer.writeLengthEncodedBytes(encodeMySqlString(text, valueCharacterSet));
+      if (typeof value !== 'string' && !(value instanceof Date)) {
+        throw new TypeError(`Result column ${column === undefined ? index + 1 : `"${column.name ?? index + 1}"`} has an unsupported value of type ${typeof value}; use null for a missing value`);
+      }
+      const isSessionText = column?.characterSet === undefined || column.characterSet === MYSQL_BINARY_COLLATION_ID;
+      const valueCharacterSet = isSessionText ? characterSet : column.characterSet;
+      const text = typeof value !== 'string'
+        ? formatTextDate(value, column?.type)
+        : isSessionText && column?.type === MySqlColumnType.Json ? toSessionJson(value, characterSet) : value;
+      if (getMySqlCharacterEncoding(valueCharacterSet) === 'utf8mb4' && text.isWellFormed()) {
+        writer.writeLengthEncodedUtf8(text);
+      } else {
+        writer.writeLengthEncodedBytes(encodeMySqlString(text, valueCharacterSet));
+      }
     }
   }
   return writer.toBuffer();
@@ -857,7 +890,7 @@ function readRequiredLengthEncodedString(reader: BufferReader, characterSet: num
   if (value === null) {
     throw new MySqlProtocolError('Column definition fields cannot be NULL');
   }
-  return decodeMySqlString(value, characterSet);
+  return decodeMySqlStringLossy(value, characterSet);
 }
 
 function encodeNullTerminatedString(value: string, characterSet: number): Buffer {

@@ -79,6 +79,26 @@ export class BufferReader {
     return value;
   }
 
+  /** Same as `readBigUInt64LE()`, but a number when it is exact, which is much faster. */
+  readUInt64LE(): number | bigint {
+    this.require(8);
+    const high = this.buffer.readUInt32LE(this.offset + 4);
+    if (high > 0x1f_ffff) return this.readBigUInt64LE();
+    const low = this.buffer.readUInt32LE(this.offset);
+    this.offset += 8;
+    return high * 0x1_0000_0000 + low;
+  }
+
+  /** Same as `readBigInt64LE()`, but a number when it is exact, which is much faster. */
+  readInt64LE(): number | bigint {
+    this.require(8);
+    const high = this.buffer.readInt32LE(this.offset + 4);
+    if (high > 0x1f_ffff || high < -0x1f_ffff) return this.readBigInt64LE();
+    const low = this.buffer.readUInt32LE(this.offset);
+    this.offset += 8;
+    return high * 0x1_0000_0000 + low;
+  }
+
   readFloatLE(): number {
     this.require(4);
     const value = this.buffer.readFloatLE(this.offset);
@@ -101,6 +121,14 @@ export class BufferReader {
     const value = this.buffer.subarray(this.offset, this.offset + length);
     this.offset += length;
     return value;
+  }
+
+  /** Moves past `length` bytes and returns where they start. */
+  skip(length: number): number {
+    this.require(length);
+    const start = this.offset;
+    this.offset += length;
+    return start;
   }
 
   readRemaining(): Buffer {
@@ -145,14 +173,18 @@ export class BufferReader {
     if (!Number.isSafeInteger(maximum) || maximum < 0) {
       throw new RangeError('maximum must be a non-negative safe integer');
     }
-    const value = this.readLengthEncodedInteger();
-    if (value === null) {
-      return null;
-    }
-    if (value > BigInt(maximum)) {
+    const marker = this.readUInt8();
+    let value: number;
+    if (marker < 0xfb) value = marker;
+    else if (marker === 0xfb) return null;
+    else if (marker === 0xfc) value = this.readUInt16LE();
+    else if (marker === 0xfd) value = this.readUInt24LE();
+    else if (marker === 0xfe) value = Number(this.readBigUInt64LE());
+    else throw new MySqlProtocolError('Invalid length-encoded integer marker');
+    if (value > maximum) {
       throw new MySqlProtocolError('Length-encoded integer exceeds the supported range');
     }
-    return Number(value);
+    return value;
   }
 
   readLengthEncodedBytes(maximumLength = Number.MAX_SAFE_INTEGER): Buffer | null {
@@ -178,46 +210,46 @@ export class BufferReader {
 }
 
 export class BufferWriter {
-  private readonly chunks: Buffer[] = [];
+  private buffer: Buffer = Buffer.alloc(0);
   private length = 0;
 
   writeUInt8(value: number): this {
     this.assertInteger(value, 0xff, 'UInt8');
-    const chunk = Buffer.allocUnsafe(1);
-    chunk.writeUInt8(value);
-    return this.append(chunk);
+    const offset = this.reserve(1);
+    this.buffer[offset] = value;
+    return this;
   }
 
   writeInt8(value: number): this {
     if (!Number.isInteger(value) || value < -0x80 || value > 0x7f) {
       throw new RangeError('Int8 value is out of range');
     }
-    const chunk = Buffer.allocUnsafe(1);
-    chunk.writeInt8(value);
-    return this.append(chunk);
+    const offset = this.reserve(1);
+    this.buffer.writeInt8(value, offset);
+    return this;
   }
 
   writeUInt16LE(value: number): this {
     this.assertInteger(value, 0xffff, 'UInt16');
-    const chunk = Buffer.allocUnsafe(2);
-    chunk.writeUInt16LE(value);
-    return this.append(chunk);
+    const offset = this.reserve(2);
+    this.buffer.writeUInt16LE(value, offset);
+    return this;
   }
 
   writeInt16LE(value: number): this {
     if (!Number.isInteger(value) || value < -0x8000 || value > 0x7fff) {
       throw new RangeError('Int16 value is out of range');
     }
-    const chunk = Buffer.allocUnsafe(2);
-    chunk.writeInt16LE(value);
-    return this.append(chunk);
+    const offset = this.reserve(2);
+    this.buffer.writeInt16LE(value, offset);
+    return this;
   }
 
   writeUInt24LE(value: number): this {
     this.assertInteger(value, 0xff_ffff, 'UInt24');
-    const chunk = Buffer.allocUnsafe(3);
-    chunk.writeUIntLE(value, 0, 3);
-    return this.append(chunk);
+    const offset = this.reserve(3);
+    this.buffer.writeUIntLE(value, offset, 3);
+    return this;
   }
 
   writeInt24LE(value: number): this {
@@ -229,79 +261,77 @@ export class BufferWriter {
 
   writeUInt32LE(value: number): this {
     this.assertInteger(value, 0xffff_ffff, 'UInt32');
-    const chunk = Buffer.allocUnsafe(4);
-    chunk.writeUInt32LE(value);
-    return this.append(chunk);
+    const offset = this.reserve(4);
+    this.buffer.writeUInt32LE(value, offset);
+    return this;
   }
 
   writeInt32LE(value: number): this {
     if (!Number.isInteger(value) || value < -0x8000_0000 || value > 0x7fff_ffff) {
       throw new RangeError('Int32 value is out of range');
     }
-    const chunk = Buffer.allocUnsafe(4);
-    chunk.writeInt32LE(value);
-    return this.append(chunk);
+    const offset = this.reserve(4);
+    this.buffer.writeInt32LE(value, offset);
+    return this;
   }
 
   writeBigUInt64LE(value: bigint): this {
     if (value < 0n || value > maximumLengthEncodedInteger) {
       throw new RangeError('UInt64 value is out of range');
     }
-    const chunk = Buffer.allocUnsafe(8);
-    chunk.writeBigUInt64LE(value);
-    return this.append(chunk);
+    const offset = this.reserve(8);
+    this.buffer.writeBigUInt64LE(value, offset);
+    return this;
   }
 
   writeBigInt64LE(value: bigint): this {
     if (value < -0x8000_0000_0000_0000n || value > 0x7fff_ffff_ffff_ffffn) {
       throw new RangeError('Int64 value is out of range');
     }
-    const chunk = Buffer.allocUnsafe(8);
-    chunk.writeBigInt64LE(value);
-    return this.append(chunk);
+    const offset = this.reserve(8);
+    this.buffer.writeBigInt64LE(value, offset);
+    return this;
   }
 
   writeFloatLE(value: number): this {
-    const chunk = Buffer.allocUnsafe(4);
-    chunk.writeFloatLE(value);
-    return this.append(chunk);
+    const offset = this.reserve(4);
+    this.buffer.writeFloatLE(value, offset);
+    return this;
   }
 
   writeDoubleLE(value: number): this {
-    const chunk = Buffer.allocUnsafe(8);
-    chunk.writeDoubleLE(value);
-    return this.append(chunk);
+    const offset = this.reserve(8);
+    this.buffer.writeDoubleLE(value, offset);
+    return this;
   }
 
   writeBytes(value: Uint8Array): this {
-    return this.append(Buffer.isBuffer(value) ? value : Buffer.from(value));
+    const offset = this.reserve(value.byteLength);
+    this.buffer.set(value, offset);
+    return this;
   }
 
   writeNullTerminatedString(value: string, encoding: BufferEncoding = 'utf8'): this {
     if (value.includes('\0')) {
       throw new TypeError('Null-terminated strings cannot contain a zero byte');
     }
-    return this.append(Buffer.from(value + '\0', encoding));
+    return this.writeBytes(Buffer.from(value + '\0', encoding));
   }
 
   writeLengthEncodedInteger(value: number | bigint): this {
-    const integer = typeof value === 'bigint' ? value : Number.isSafeInteger(value) ? BigInt(value) : -1n;
-    if (integer < 0n || integer > maximumLengthEncodedInteger) {
+    if (typeof value === 'number' ? !Number.isSafeInteger(value) || value < 0 : value < 0n || value > maximumLengthEncodedInteger) {
       throw new RangeError('Length-encoded integer is out of range');
     }
-    if (integer < 0xfb) {
-      return this.writeUInt8(Number(integer));
+    if (value < 0xfb) {
+      return this.writeUInt8(Number(value));
     }
-    if (integer <= 0xffffn) {
-      this.writeUInt8(0xfc);
-      return this.writeUInt16LE(Number(integer));
+    if (value <= 0xffff) {
+      return this.writeUInt8(0xfc).writeUInt16LE(Number(value));
     }
-    if (integer <= 0xff_ffffn) {
-      this.writeUInt8(0xfd);
-      return this.writeUInt24LE(Number(integer));
+    if (value <= 0xff_ffff) {
+      return this.writeUInt8(0xfd).writeUInt24LE(Number(value));
     }
-    this.writeUInt8(0xfe);
-    return this.writeBigUInt64LE(integer);
+    return this.writeUInt8(0xfe).writeBigUInt64LE(BigInt(value));
   }
 
   writeLengthEncodedBytes(value: Uint8Array | null): this {
@@ -316,14 +346,36 @@ export class BufferWriter {
     return this.writeLengthEncodedBytes(value === null ? null : Buffer.from(value, encoding));
   }
 
-  toBuffer(): Buffer {
-    return Buffer.concat(this.chunks, this.length);
+  /** Same as `writeLengthEncodedString()`, without an extra copy for short text. The text must be well-formed. */
+  writeLengthEncodedUtf8(value: string): this {
+    const maximumLength = value.length * 3;
+    if (maximumLength >= 0xfb) {
+      return this.writeLengthEncodedBytes(Buffer.from(value, 'utf8'));
+    }
+    const offset = this.reserve(maximumLength + 1);
+    const length = this.buffer.write(value, offset + 1, 'utf8');
+    this.buffer[offset] = length;
+    this.length = offset + 1 + length;
+    return this;
   }
 
-  private append(chunk: Buffer): this {
-    this.chunks.push(chunk);
-    this.length += chunk.length;
-    return this;
+  /** Returns what was written so far. The writer can go on, and does not change the returned bytes. */
+  toBuffer(): Buffer {
+    return this.buffer.subarray(0, this.length);
+  }
+
+  /** Makes room for `size` bytes and returns where they start. */
+  private reserve(size: number): number {
+    const offset = this.length;
+    const needed = offset + size;
+    if (needed > this.buffer.length) {
+      // Grows by half, so that one large value does not double its own size.
+      const grown = Buffer.allocUnsafe(offset === 0 ? Math.max(needed + 16, 64) : Math.max(needed, Math.ceil(offset * 1.5), 128));
+      this.buffer.copy(grown, 0, 0, offset);
+      this.buffer = grown;
+    }
+    this.length = needed;
+    return offset;
   }
 
   private assertInteger(value: number, maximum: number, name: string): void {

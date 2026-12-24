@@ -12,9 +12,12 @@ import {
   encodeMySqlString,
   getMySqlCharacterEncoding,
   MYSQL_BINARY_COLLATION_ID,
-  MYSQL_UTF8MB4_BINARY_COLLATION_ID,
+  toSessionJson,
 } from './charset.js';
-import { MySqlColumnFlag, MySqlColumnType, MySqlCommand, MySqlCursorType } from './messages.js';
+import { createCellReader } from './cells.js';
+import { MySqlColumnFlag, MySqlColumnType, MySqlCommand, MySqlCursorType, toWireValue, type ColumnDefinitionOptions } from './messages.js';
+
+export { isBinaryColumn } from './cells.js';
 
 const PARAMETER_COUNT_AVAILABLE = 0x08;
 
@@ -140,23 +143,40 @@ export function decodeBinaryRow(
 ): readonly (string | Buffer | null)[] {
   getMySqlCharacterEncoding(characterSet);
   validateMaximumBytes(maximumFieldBytes, 'maximumFieldBytes');
-  const reader = new BufferReader(payload);
-  if (reader.readUInt8() !== 0x00) {
-    throw new MySqlProtocolError('Binary result row has an invalid header');
-  }
+  return createBinaryRowReader(columns, characterSet, false, maximumFieldBytes)(payload);
+}
+
+/** Reads rows of the binary protocol, which prepared statements use. Every value becomes the text that `query()` would give. */
+export function createBinaryRowReader(
+  columns: readonly MySqlResultColumn[],
+  characterSet: number,
+  asBytes: boolean,
+  maximumFieldBytes = Number.MAX_SAFE_INTEGER,
+): (packet: Buffer) => (string | Buffer | null)[] {
+  const readers = columns.map((column) => {
+    const read = createBinaryValueReader(column, characterSet, asBytes, maximumFieldBytes);
+    // Numbers and dates arrive in binary form, so their text has to be made even for a caller who wants bytes.
+    return (reader: BufferReader, packet: Buffer): string | Buffer => {
+      const value = read(reader, packet);
+      return asBytes && typeof value === 'string' ? Buffer.from(value, 'latin1') : value;
+    };
+  });
   const bitmapLength = Math.floor((columns.length + 7 + 2) / 8);
-  const nullBitmap = reader.readBytes(bitmapLength);
-  const row: (string | Buffer | null)[] = [];
-  for (let index = 0; index < columns.length; index += 1) {
-    const bit = index + 2;
-    if (((nullBitmap[bit >>> 3] ?? 0) & (1 << (bit & 7))) !== 0) {
-      row.push(null);
-      continue;
+  return (packet) => {
+    const reader = new BufferReader(packet);
+    if (reader.readUInt8() !== 0x00) {
+      throw new MySqlProtocolError('Binary result row has an invalid header');
     }
-    row.push(readBinaryValue(reader, columns[index], maximumFieldBytes, characterSet));
-  }
-  reader.assertDone();
-  return row;
+    const bitmap = reader.skip(bitmapLength);
+    const row: (string | Buffer | null)[] = [];
+    for (const [index, read] of readers.entries()) {
+      const bit = index + 2;
+      const isNull = ((packet[bitmap + (bit >>> 3)] ?? 0) & (1 << (bit & 7))) !== 0;
+      row.push(isNull ? null : read(reader, packet));
+    }
+    reader.assertDone();
+    return row;
+  };
 }
 
 export interface MySqlParameterType {
@@ -311,8 +331,8 @@ export function decodeStatementExecute(
 }
 
 export function encodeBinaryRow(
-  row: readonly (string | number | bigint | Date | Buffer | null)[],
-  columns: readonly { readonly type?: MySqlColumnType; readonly flags?: number; readonly characterSet?: number }[],
+  row: readonly (string | number | bigint | boolean | Date | Uint8Array | null)[],
+  columns: readonly Pick<ColumnDefinitionOptions, 'type' | 'flags' | 'characterSet'>[],
   characterSet = 45,
 ): Buffer {
   getMySqlCharacterEncoding(characterSet);
@@ -328,7 +348,8 @@ export function encodeBinaryRow(
     }
   });
   writer.writeBytes(nullBitmap);
-  row.forEach((value, index) => {
+  row.forEach((input, index) => {
+    const value = toWireValue(input);
     if (value === null) {
       return;
     }
@@ -337,10 +358,14 @@ export function encodeBinaryRow(
       throw new MySqlProtocolError('Prepared query result is missing column metadata');
     }
     const type = column.type ?? MySqlColumnType.VarString;
-    const valueCharacterSet = column.characterSet === undefined || column.characterSet === MYSQL_BINARY_COLLATION_ID
-      ? type === MySqlColumnType.Json ? MYSQL_UTF8MB4_BINARY_COLLATION_ID : characterSet
-      : column.characterSet;
-    writeBinaryValue(writer, value, type, ((column.flags ?? 0) & MySqlColumnFlag.Unsigned) !== 0, valueCharacterSet);
+    const isSessionText = column.characterSet === undefined || column.characterSet === MYSQL_BINARY_COLLATION_ID;
+    writeBinaryValue(
+      writer,
+      isSessionText && type === MySqlColumnType.Json && typeof value === 'string' ? toSessionJson(value, characterSet) : value,
+      type,
+      ((column.flags ?? 0) & MySqlColumnFlag.Unsigned) !== 0,
+      isSessionText ? characterSet : column.characterSet,
+    );
   });
   return writer.toBuffer();
 }
@@ -480,7 +505,8 @@ function encodeParameter(value: MySqlParameter, characterSet: number): EncodedPa
       throw new TypeError('Numeric parameters must be finite');
     }
     const writer = new BufferWriter();
-    if (Number.isInteger(value)) {
+    // From 2^64 on, a number cannot be meant as an integer column's value, so it is sent as DOUBLE like a fraction.
+    if (Number.isInteger(value) && Math.abs(value) < 2 ** 64) {
       if (!Number.isSafeInteger(value)) {
         throw new RangeError('Integer parameters outside the safe number range must use bigint or string');
       }
@@ -499,7 +525,7 @@ function encodeParameter(value: MySqlParameter, characterSet: number): EncodedPa
       bytes: new BufferWriter().writeLengthEncodedBytes(bytes).toBuffer(),
     };
   }
-  if (Buffer.isBuffer(value)) {
+  if (value instanceof Uint8Array) {
     return {
       type: MySqlColumnType.Blob,
       unsigned: false,
@@ -861,59 +887,59 @@ function parseTime(value: string | number | bigint | Date | Buffer): {
   };
 }
 
-function readBinaryValue(
-  reader: BufferReader,
-  column: MySqlResultColumn | undefined,
-  maximumFieldBytes: number,
+function createBinaryValueReader(
+  column: MySqlResultColumn,
   characterSet: number,
-): string | Buffer {
-  if (column === undefined) {
-    throw new MySqlProtocolError('Binary result row has no column metadata');
-  }
+  asBytes: boolean,
+  maximumFieldBytes: number,
+): (reader: BufferReader, packet: Buffer) => string | Buffer {
   const unsigned = (column.flags & MySqlColumnFlag.Unsigned) !== 0;
-  const numeric = (value: string): string => formatZeroFill(value, column);
-  switch (column.type) {
+  const { decimals, type } = column;
+  const numeric = (read: (reader: BufferReader) => string): (reader: BufferReader) => string =>
+    (column.flags & MySqlColumnFlag.ZeroFill) === 0 ? read : (reader) => formatZeroFill(read(reader), column);
+  switch (type) {
     case MySqlColumnType.Tiny:
-      return numeric(unsigned ? String(reader.readUInt8()) : String(reader.readInt8()));
+      return numeric(unsigned ? (reader) => String(reader.readUInt8()) : (reader) => String(reader.readInt8()));
     case MySqlColumnType.Short:
-      return numeric(unsigned ? String(reader.readUInt16LE()) : String(reader.readInt16LE()));
+      return numeric(unsigned ? (reader) => String(reader.readUInt16LE()) : (reader) => String(reader.readInt16LE()));
     case MySqlColumnType.Year:
-      return String(reader.readUInt16LE()).padStart(4, '0');
+      return (reader) => String(reader.readUInt16LE()).padStart(4, '0');
     case MySqlColumnType.Long:
-      return numeric(unsigned ? String(reader.readUInt32LE()) : String(reader.readInt32LE()));
+      return numeric(unsigned ? (reader) => String(reader.readUInt32LE()) : (reader) => String(reader.readInt32LE()));
     case MySqlColumnType.Int24:
-      return numeric(String(readInt24(reader, unsigned)));
+      return numeric((reader) => String(readInt24(reader, unsigned)));
     case MySqlColumnType.LongLong:
-      return numeric(String(unsigned ? reader.readBigUInt64LE() : reader.readBigInt64LE()));
+      return numeric((reader) => String(unsigned ? reader.readUInt64LE() : reader.readInt64LE()));
     case MySqlColumnType.Float:
-      return numeric(formatBinaryFloat(reader.readFloatLE(), column.decimals, true));
+      return numeric((reader) => formatBinaryFloat(reader.readFloatLE(), decimals, true));
     case MySqlColumnType.Double:
-      return numeric(formatBinaryFloat(reader.readDoubleLE(), column.decimals, false));
+      return numeric((reader) => formatBinaryFloat(reader.readDoubleLE(), decimals, false));
     case MySqlColumnType.Null:
-      throw new MySqlProtocolError('NULL binary column was not marked in the null bitmap');
+      return () => {
+        throw new MySqlProtocolError('NULL binary column was not marked in the null bitmap');
+      };
     case MySqlColumnType.Date:
     case MySqlColumnType.NewDate:
-      return readBinaryDate(reader);
+      return readBinaryDate;
     case MySqlColumnType.Time:
     case MySqlColumnType.Time2:
-      return readBinaryTime(reader, column.decimals);
+      return (reader) => readBinaryTime(reader, decimals);
     case MySqlColumnType.Timestamp:
     case MySqlColumnType.Timestamp2:
+      return (reader) => readBinaryDateTime(reader, true, decimals);
     case MySqlColumnType.DateTime:
     case MySqlColumnType.DateTime2:
-      return readBinaryDateTime(reader, column.type === MySqlColumnType.Timestamp || column.type === MySqlColumnType.Timestamp2, column.decimals);
+      return (reader) => readBinaryDateTime(reader, false, decimals);
     default: {
-      const value = reader.readLengthEncodedBytes(maximumFieldBytes);
-      if (value === null) {
-        throw new MySqlProtocolError('Binary result value is NULL without a null-bitmap marker');
-      }
-      if (isBinaryColumn(column)) {
-        return value;
-      }
-      const valueCharacterSet = column.characterSet === MYSQL_BINARY_COLLATION_ID
-        ? column.type === MySqlColumnType.Json ? MYSQL_UTF8MB4_BINARY_COLLATION_ID : characterSet
-        : column.characterSet;
-      return decodeMySqlString(value, valueCharacterSet);
+      const read = createCellReader(column, characterSet, asBytes);
+      return (reader, packet) => {
+        const length = reader.readLengthEncodedNumber(maximumFieldBytes);
+        if (length === null) {
+          throw new MySqlProtocolError('Binary result value is NULL without a null-bitmap marker');
+        }
+        const start = reader.skip(length);
+        return read(packet, start, start + length);
+      };
     }
   }
 }
@@ -927,7 +953,7 @@ function formatZeroFill(value: string, column: MySqlResultColumn): string {
   return value.padStart(column.columnLength, '0');
 }
 
-function formatBinaryFloat(value: number, decimals: number, singlePrecision: boolean): string {
+export function formatBinaryFloat(value: number, decimals: number, singlePrecision: boolean): string {
   if (!Number.isFinite(value)) return String(value);
   if (decimals <= 30) {
     if (Math.abs(value) >= 1e16) {
@@ -940,6 +966,9 @@ function formatBinaryFloat(value: number, decimals: number, singlePrecision: boo
 
   const rounded = singlePrecision ? Number(value.toPrecision(6)) : value;
   if (rounded === 0) return '0';
+  // In this range JavaScript and MySQL write the same digits.
+  const magnitude = Math.abs(rounded);
+  if (magnitude >= 1e-6 && magnitude < 1e15) return String(rounded);
   const sign = rounded < 0 ? '-' : '';
   const [mantissa = '', exponentText = '0'] = Math.abs(rounded).toExponential().split('e');
   const exponent = Number(exponentText);
@@ -1042,20 +1071,6 @@ function isBinaryType(type: MySqlColumnType): boolean {
     type === MySqlColumnType.Bit ||
     type === MySqlColumnType.Geometry ||
     type === MySqlColumnType.Vector;
-}
-
-export function isBinaryColumn(column: Pick<MySqlResultColumn, 'flags' | 'characterSet' | 'type'>): boolean {
-  if (column.type === MySqlColumnType.Bit || column.type === MySqlColumnType.Geometry || column.type === MySqlColumnType.Vector) {
-    return true;
-  }
-  const isStringOrBlob = column.type === MySqlColumnType.VarChar ||
-    column.type === MySqlColumnType.VarString ||
-    column.type === MySqlColumnType.String ||
-    column.type === MySqlColumnType.TinyBlob ||
-    column.type === MySqlColumnType.MediumBlob ||
-    column.type === MySqlColumnType.LongBlob ||
-    column.type === MySqlColumnType.Blob;
-  return isStringOrBlob && column.characterSet === MYSQL_BINARY_COLLATION_ID;
 }
 
 function pad2(value: number): string {

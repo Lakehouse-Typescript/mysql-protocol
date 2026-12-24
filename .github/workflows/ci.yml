@@ -35,3 +35,48 @@ jobs:
 
       - name: Check npm package
         run: npm pack --dry-run
+
+  mysql:
+    name: MySQL ${{ matrix.mysql }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        mysql: ['8.0', '8.4']
+    services:
+      mysql:
+        image: mysql:${{ matrix.mysql }}
+        env:
+          MYSQL_ROOT_PASSWORD: test
+          MYSQL_DATABASE: protocol_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -ptest"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Test against MySQL
+        run: npm test
+        env:
+          MYSQL_PROTOCOL_TEST_HOST: 127.0.0.1
+          MYSQL_PROTOCOL_TEST_PORT: 3306
+          MYSQL_PROTOCOL_TEST_DATABASE: protocol_test
+          MYSQL_PROTOCOL_TEST_USER: root
+          MYSQL_PROTOCOL_TEST_PASSWORD: test
+          MYSQL_PROTOCOL_TEST_ALLOW_PUBLIC_KEY_RETRIEVAL: 1
+          MYSQL_PROTOCOL_TEST_REPLICATION: 1

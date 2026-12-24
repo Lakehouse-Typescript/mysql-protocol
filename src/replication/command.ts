@@ -7,14 +7,22 @@ const binlogDumpNonBlock = 0x0001;
 const binlogThroughGtid = 0x0004;
 
 export interface MySqlBinlogReplicationOptions {
+  /** A number no other replica of this source uses. */
   readonly serverId: number;
-  readonly fileName?: string;
-  readonly position?: number | bigint;
-  readonly gtidSet?: string;
-  readonly nonBlocking?: boolean;
-  readonly verifyChecksums?: boolean;
-  readonly maxTransactionPayloadBytes?: number;
-  readonly maxTransactionPayloadEvents?: number;
+  /** Binary log file to start in, such as `mysql-bin.000001`. */
+  readonly fileName?: string | undefined;
+  /** Byte position in that file. Default: 4, its start. */
+  readonly position?: number | bigint | undefined;
+  /** Transactions you already have, such as `24bc7850-2c16-11e6-a073-0242ac110002:1-12`. The source sends the others. */
+  readonly gtidSet?: string | undefined;
+  /** Ends the stream at the end of the log instead of waiting for new events. */
+  readonly nonBlocking?: boolean | undefined;
+  /** Default: `true`. */
+  readonly verifyChecksums?: boolean | undefined;
+  readonly maxTransactionPayloadBytes?: number | undefined;
+  readonly maxTransactionPayloadEvents?: number | undefined;
+  /** Ends the stream and its connection. The waiting read rejects with the signal's reason. */
+  readonly signal?: AbortSignal | undefined;
 }
 
 export function encodeBinlogDumpCommand(options: MySqlBinlogReplicationOptions, characterSet = 45): Buffer {

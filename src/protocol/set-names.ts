@@ -1,6 +1,48 @@
 import { MySqlError } from '../errors.js';
 import { getMySqlCharacterEncoding, getMySqlCharacterSetCollationId } from './charset.js';
 
+/**
+ * Whether a statement could change session settings such as the character set, the default database or the SQL mode. It answers
+ * without reading all of a long text, and says yes when in doubt.
+ */
+export function mayChangeSession(sql: string, multiStatements: boolean): boolean {
+  if (multiStatements) return /\b(?:set|use|execute)\b|\/\*M?!/i.test(sql);
+  // EXECUTE runs a statement that this one does not show.
+  return ['', 'SET', 'USE', 'EXECUTE'].includes(readFirstWord(sql));
+}
+
+/** Whether a statement could select another default database. Says yes when in doubt. */
+export function maySelectDatabase(sql: string, multiStatements: boolean): boolean {
+  const word = multiStatements ? '' : readFirstWord(sql);
+  return word === 'USE' || (word === '' && /\buse\b/i.test(sql));
+}
+
+/** Returns the first word in capitals, or nothing when the statement starts with something else, such as an executable comment. */
+function readFirstWord(sql: string): string {
+  const keyword = /[a-z]*/iy;
+  keyword.lastIndex = skipCommentsAndSpace(sql);
+  return keyword.exec(sql)?.[0].toUpperCase() ?? '';
+}
+
+/** Returns where the first word of a statement starts. An executable comment counts as a word. */
+function skipCommentsAndSpace(sql: string): number {
+  let position = 0;
+  for (;;) {
+    while (/[\s(]/.test(sql[position] ?? '')) position += 1;
+    let end: number;
+    if (sql.startsWith('/*', position) && !/^M?!/.test(sql.slice(position + 2, position + 4))) {
+      end = sql.indexOf('*/', position + 2) + 2;
+      if (end === 1) return sql.length;
+    } else if (sql[position] === '#' || (sql.startsWith('--', position) && /^\s?$/.test(sql[position + 2] ?? ''))) {
+      end = sql.indexOf('\n', position) + 1;
+      if (end === 0) return sql.length;
+    } else {
+      return position;
+    }
+    position = end;
+  }
+}
+
 export function parseSetNamesCharacterSets(
   sql: string,
   initialCharacterSet: number,
@@ -104,22 +146,21 @@ function parseCharacterSetStatement(
 
   const requestedEncoding = requestedCharacterSet === 'utf8' || requestedCharacterSet === 'utf8mb3'
     ? 'utf8mb3'
-    : requestedCharacterSet === 'utf8mb4' || requestedCharacterSet === 'latin1'
+    : requestedCharacterSet === 'utf8mb4' || requestedCharacterSet === 'latin1' || requestedCharacterSet === 'ascii'
       ? requestedCharacterSet
       : undefined;
   if (requestedEncoding === undefined) {
-    throw new MySqlError(`MySQL character set '${characterSetToken}' is not supported`, { code: 1115, sqlState: '42000' });
+    throw new MySqlError(`MySQL character set '${characterSetToken}' is not supported`, { code: 'ER_UNKNOWN_CHARACTER_SET' });
   }
 
   if (collationName !== undefined) {
     const characterSet = getMySqlCharacterSetCollationId(collationName, requestedEncoding);
     if (characterSet === undefined) {
-      throw new MySqlError(`Unknown MySQL collation '${collationName}'`, { code: 1273, sqlState: 'HY000' });
+      throw new MySqlError(`Unknown MySQL collation '${collationName}'`, { code: 'ER_UNKNOWN_COLLATION' });
     }
     if (getMySqlCharacterEncoding(characterSet) !== requestedEncoding) {
       throw new MySqlError(`Collation '${collationName}' is not valid for character set '${characterSetToken}'`, {
-        code: 1253,
-        sqlState: '42000',
+        code: 'ER_COLLATION_CHARSET_MISMATCH',
       });
     }
     return characterSet;
@@ -132,6 +173,7 @@ function parseCharacterSetStatement(
 
   if (requestedEncoding === 'utf8mb3') return 33;
   if (requestedEncoding === 'latin1') return 8;
+  if (requestedEncoding === 'ascii') return 11;
   return isMySql8OrNewer(serverVersion) ? 255 : 45;
 }
 
