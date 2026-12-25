@@ -76,6 +76,23 @@ The root entry point exports the main client, pool, server, error, type,
 protocol, and replication APIs. The focused entry points expose the same
 features by area.
 
+## Scope a pool and its leases
+
+```ts
+import { MySqlProtocolPool } from "mysql-protocol";
+
+async function checkConnection() {
+  await using pool = new MySqlProtocolPool({ host: "127.0.0.1", user: "app", max: 2 });
+  await using connection = await pool.connect();
+  return await connection.query("SELECT 1");
+}
+```
+
+TypeScript disposes resources in reverse order on return or throw. The
+connection returns first, then the pool ends. A long-running service can
+keep the pool in its outer scope and lease one connection per request.
+The same pattern works with `PostgresProtocolPool` from `postgres-protocol`.
+
 ## Development
 
 ```sh
