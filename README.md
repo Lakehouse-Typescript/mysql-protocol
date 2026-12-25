@@ -93,6 +93,31 @@ connection returns first, then the pool ends. A long-running service can
 keep the pool in its outer scope and lease one connection per request.
 The same pattern works with `PostgresProtocolPool` from `postgres-protocol`.
 
+## Reuse a pool after a query error
+
+Run this with a local MySQL server and set `MYSQL_USER` and `MYSQL_PASSWORD` for a test account. Each call leases the single connection. The second call can acquire it after the first query fails and the third can acquire it after an early return.
+
+```ts
+import { MySqlError, MySqlProtocolPool } from "mysql-protocol";
+
+await using pool = new MySqlProtocolPool({
+  host: "127.0.0.1", user: process.env["MYSQL_USER"] ?? "app",
+  password: process.env["MYSQL_PASSWORD"] ?? "", max: 1,
+});
+async function read(mode: "fail" | "skip" | "read") {
+  await using lease = await pool.connect();
+  if (mode === "skip") return [];
+  return await lease.queryRows(mode === "fail" ? "SELECT FROM" : "SELECT 1 AS ok");
+}
+try {
+  await read("fail");
+} catch (error) {
+  if (!(error instanceof MySqlError) || error.code !== "ER_PARSE_ERROR") throw error;
+}
+await read("skip");
+console.log(await read("read"));
+```
+
 ## Development
 
 ```sh
