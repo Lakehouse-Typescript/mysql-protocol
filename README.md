@@ -1,5 +1,7 @@
 # mysql-protocol
 
+Node.js 22.15.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+
 `mysql-protocol` is a TypeScript implementation of the MySQL classic protocol
 for Node.js. Use it to connect to MySQL-compatible servers, build a protocol
 server around your own query engine, or consume binary logs.
@@ -15,6 +17,11 @@ npm install mysql-protocol
 ```
 
 ## Connect and run a query
+
+Use a TLS-enabled MySQL server on loopback. Set the connection details
+to your local account and save its trusted CA certificate as `mysql-ca.pem`.
+The query expects a `users` table with `id` and `name` columns in the `app`
+database. Add a row with ID `42` to see its name.
 
 ```ts
 import { readFileSync } from 'node:fs';
@@ -102,3 +109,6 @@ decoding.
 
 The package source is in [`src/`](src/). Public types are emitted alongside
 the JavaScript build in `dist/`.
+
+[lh-pkg]: https://www.npmjs.com/package/mysql-protocol
+[lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs

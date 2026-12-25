@@ -1,7 +1,7 @@
 {
   "name": "mysql-protocol",
   "version": "0.1.1",
-  "description": "MySQL classic protocol clients, servers, connection pools, and replication for Node.js.",
+  "description": "Build MySQL wire protocol clients and servers in TypeScript with pooling and replication.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/mysql-protocol.git"
@@ -18,7 +18,10 @@
     "server",
     "replication",
     "typescript",
-    "nodejs"
+    "nodejs",
+    "mysql-client",
+    "mysql-server",
+    "connection-pool"
   ],
   "license": "Apache-2.0",
   "type": "module",
@@ -27,6 +30,7 @@
   },
   "files": [
     "dist/",
+    "!dist/**/*.map",
     "docs/",
     "README.md",
     "CHANGELOG.md",
@@ -77,7 +81,7 @@
   "scripts": {
     "lint": "npm run lint:errors",
     "lint:errors": "node scripts/check-error-contracts.mjs",
-    "prepack": "npm run build",
+    "prepack": "npm run build -- --sourceMap false --inlineSources false",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test"
