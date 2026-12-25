@@ -6,7 +6,7 @@ Node.js 22.15.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
 for Node.js. Use it to connect to MySQL-compatible servers, build a protocol
 server around your own query engine, or consume binary logs.
 
-[Quick start](#connect-and-run-a-query) · [Guides](#guides) · [Development](#development) · [License](LICENSE)
+[Quick start](#connect-and-run-a-query) · [Features](https://github.com/Lakehouse-Typescript/mysql-protocol/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](LICENSE)
 
 Requires Node.js 22.15 or newer.
 
@@ -59,8 +59,6 @@ set of a command with exact text values by position.
 - [Building a protocol server](docs/server.md)
 - [Binary log replication](docs/replication.md)
 - [Protocol, wire, and authentication utilities](docs/protocol.md)
-
-See [CHANGELOG.md](CHANGELOG.md) for version-by-version updates.
 
 ## Package entry points
 
