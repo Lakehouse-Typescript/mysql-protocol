@@ -85,8 +85,8 @@ column has, so describe these too: text of an unknown character set stays a
 `Buffer`.
 
 `TIMESTAMP` values are text in UTC, because the log has no session time zone. With
-`binlog_row_image = MINIMAL`, rows contain only the logged columns. Partial JSON
-updates (`binlog_row_value_options = PARTIAL_JSON`) are not supported.
+`binlog_row_image = MINIMAL`, rows contain only the logged columns. For JSON updates, configure MySQL to log complete values
+by leaving `PARTIAL_JSON` out of `binlog_row_value_options`.
 
 ## Event data
 
