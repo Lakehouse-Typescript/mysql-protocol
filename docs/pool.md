@@ -28,6 +28,22 @@ try {
 `pool.queryRows()`, `pool.query()` and `pool.queryStream()` acquire a connection, run the operation,
 and return the connection to the pool.
 
+## Repeat a parameterized query
+
+Use `executeMany()` to prepare once and run a bounded batch on one connection.
+The results are in input order. Each entry has the same shape as the result of
+`pool.query()`. The pool resets the session once after the batch.
+
+```ts
+const results = await pool.executeMany('SELECT name FROM users WHERE id = ?', [[10], [20]]);
+console.log(results[0]?.[0]?.rows);
+```
+
+An empty batch uses no connection. A parameter count mismatch stops the batch
+before any execution. A server error or cancellation stops further executions.
+Earlier writes can already be committed. For atomic writes, use a transaction
+inside `withConnection()`. Keep batches small enough to hold the results in memory.
+
 ## Share a session
 
 Use `withConnection()` for a transaction or a sequence that depends on session

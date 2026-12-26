@@ -127,3 +127,36 @@ test('a pool without a database reuses connections until one selects a database'
       await pool.end();
     }
   }));
+
+test('executeMany prepares once, preserves order and resets between batches even after errors', async () => {
+  const prepared = [];
+  const executed = [];
+  await withServer({
+    describe: ({ sql }) => { prepared.push(sql); return {}; },
+    execute: ({ input }) => {
+      if (input.sql !== 'SELECT ?') return value('ok');
+      const [parameter] = input.parameters;
+      executed.push(parameter);
+      if (parameter === 'bad') throw new MySqlError('Bad', { code: 'ER_PARSE_ERROR' });
+      return value(parameter);
+    },
+  }, async (connection) => {
+    const pool = new MySqlProtocolPool({ ...connection, max: 1 });
+    try {
+      const sql = 'SELECT ?';
+      assert.deepEqual(await pool.executeMany(sql, []), []);
+      await assert.rejects(pool.executeMany(sql, [['a']], { signal: AbortSignal.abort() }), { name: 'AbortError' });
+      assert.deepEqual(prepared, []);
+      const results = await pool.executeMany(sql, [['a'], ['b'], ['a']]);
+      assert.deepEqual(results.map(([result]) => result.rows), [[['a']], [['b']], [['a']]]);
+      assert.deepEqual(prepared, [sql]);
+      await assert.rejects(pool.executeMany(sql, [['skip'], []]), RangeError);
+      await assert.rejects(pool.executeMany(sql, [['first'], ['bad'], ['last']]), { code: 'ER_PARSE_ERROR' });
+      assert.deepEqual((await pool.query(sql, ['after']))[0].rows, [['after']]);
+      assert.deepEqual(prepared, [sql, sql, sql, sql]);
+      assert.deepEqual(executed, ['a', 'b', 'a', 'first', 'bad', 'after']);
+    } finally {
+      await pool.end();
+    }
+  });
+});

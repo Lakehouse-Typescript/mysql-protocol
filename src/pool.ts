@@ -360,6 +360,37 @@ export class MySqlProtocolPool {
     }
   }
 
+  /**
+   * Executes one prepared statement for each set of parameters, in order on one lease.
+   * The first error stops the batch. Earlier statements may already have committed.
+   */
+  async executeMany(
+    sql: string,
+    batches: readonly (readonly MySqlParameter[])[],
+    options: MySqlCallOptions = {},
+  ): Promise<readonly (readonly MySqlQueryResult[])[]> {
+    options.signal?.throwIfAborted();
+    if (batches.length === 0) return [];
+    const connection = await this.connect(options);
+    try {
+      const statement = await connection.prepare(sql, options);
+      // Check every arity before executing the first statement.
+      for (const parameters of batches) {
+        if (parameters.length !== statement.parameterCount) {
+          throw new RangeError(`Prepared statement expects ${statement.parameterCount} parameters but received ${parameters.length}`);
+        }
+      }
+      const results: (readonly MySqlQueryResult[])[] = [];
+      for (const parameters of batches) {
+        results.push(await statement.execute({ parameters, signal: options.signal }));
+      }
+      return results;
+    } finally {
+      // Release invalidates the statement and resets the session before the next lease.
+      if (!connection.isReleased) connection.release();
+    }
+  }
+
   /** Runs SQL on any free connection and returns its rows as objects, like `client.queryRows()`. */
   async queryRows<Row extends object = MySqlRow>(sql: string, parameters?: readonly MySqlParameter[] | MySqlQueryOptions): Promise<Row[]> {
     const connection = await this.connect(callOptions(parameters));
