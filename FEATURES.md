@@ -1,4 +1,6 @@
-# MySQL protocol features
+# MySQL Protocol features
+
+[Quick start](README.md#connect-and-run-a-query) · [mysql-protocol](README.md)
 
 ## Connect to MySQL
 

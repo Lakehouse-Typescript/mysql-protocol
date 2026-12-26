@@ -1,10 +1,8 @@
-# mysql-protocol
+# MySQL Protocol — TypeScript clients and servers
 
-Node.js 22.15.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+Build MySQL wire protocol clients and servers in TypeScript with connection pooling and binary log replication. Use the classic protocol from Node.js to connect to a database, serve your own query engine, or consume changes from the binlog.
 
-`mysql-protocol` is a TypeScript implementation of the MySQL classic protocol
-for Node.js. Use it to connect to MySQL-compatible servers, build a protocol
-server around your own query engine, or consume binary logs.
+Node.js 22.15.0+ · [`mysql-protocol` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
 [Quick start](#connect-and-run-a-query) · [Features](https://github.com/Lakehouse-Typescript/mysql-protocol/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](LICENSE)
 

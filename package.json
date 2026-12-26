@@ -1,7 +1,7 @@
 {
   "name": "mysql-protocol",
   "version": "0.2.0",
-  "description": "Build MySQL wire protocol clients and servers in TypeScript with pooling and replication.",
+  "description": "Build MySQL wire protocol clients and servers in TypeScript with connection pooling and binary log replication.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/mysql-protocol.git"
