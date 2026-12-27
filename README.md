@@ -167,5 +167,16 @@ decoding.
 The package source is in [`src/`](src/). Public types are emitted alongside
 the JavaScript build in `dist/`.
 
+### Read a result across frame boundaries
+
+The client advertises a message limit during connection setup. The framing
+tests compare a result spanning multiple frames with the same path under a
+smaller advertised limit.
+
+```sh
+npm run build
+node --test test/large-result-framing.test.mjs
+```
+
 [lh-pkg]: https://www.npmjs.com/package/mysql-protocol
 [lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs
