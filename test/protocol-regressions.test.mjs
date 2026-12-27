@@ -7,6 +7,7 @@ import {
   MySqlProtocolPool,
   createMySqlProtocolServer,
 } from '../dist/index.js';
+import { formatGtidSet } from '../dist/replication/gtid.js';
 import { PacketChannel } from '../dist/protocol/packet.js';
 import {
   decodeHandshake,
@@ -105,6 +106,17 @@ test('QUERY_EVENT parser reads one-byte DDL status values and the database overf
 
   assert.equal(ddlStatus.query?.query, 'CREATE DATABASE test');
   assert.equal(overflowStatus.query?.query, 'CREATE DATABASE test');
+});
+
+test('formatting coalesces intervals across GTID fragments without changing the inputs', () => {
+  const sid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+  const intervals = Object.freeze([{ start: 4n, end: 6n }, { start: 1n, end: 3n }]);
+  assert.equal(formatGtidSet([
+    { sid, intervals },
+    { sid, intervals: [{ start: 3n, end: 5n }] },
+    { sid, tag: 'other', intervals },
+  ]), `${sid}:1-5:other:1-2:4-5`);
+  assert.throws(() => formatGtidSet([{ sid, intervals: [{ start: 0n, end: 2n }] }]), RangeError);
 });
 
 test('anonymous GTID events allow their zero sequence number', () => {

@@ -80,8 +80,7 @@ export function formatGtidSet(entries: readonly MySqlGtidSetEntry[]): string {
   for (const entry of entries) {
     const sid = normalizeSid(entry.sid);
     const tag = entry.tag === undefined ? '' : normalizeTag(entry.tag);
-    const intervals = normalizeIntervals(entry.intervals);
-    if (intervals.length === 0) {
+    if (entry.intervals.length === 0) {
       continue;
     }
     let tags = grouped.get(sid);
@@ -89,9 +88,13 @@ export function formatGtidSet(entries: readonly MySqlGtidSetEntry[]): string {
       tags = new Map();
       grouped.set(sid, tags);
     }
-    const current = tags.get(tag) ?? [];
-    current.push(...intervals);
-    tags.set(tag, current);
+    // Normalize once after combining every fragment for this SID and tag.
+    let current = tags.get(tag);
+    if (current === undefined) {
+      current = [];
+      tags.set(tag, current);
+    }
+    for (const interval of entry.intervals) current.push(interval);
   }
 
   return [...grouped.entries()]

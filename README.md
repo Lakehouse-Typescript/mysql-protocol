@@ -19,16 +19,21 @@ npm install mysql-protocol
 Use a TLS-enabled MySQL server on loopback. Set the connection details
 to your local account and save its trusted CA certificate as `mysql-ca.pem`.
 The query expects a `users` table with `id` and `name` columns in the `app`
-database. Add a row with ID `42` to see its name.
+database. Add a row with ID `42` to see its name. Set `MYSQL_PASSWORD`
+in the current shell, save this as `query.mts` next to the CA file, and run
+`node --experimental-strip-types query.mts`.
 
 ```ts
 import { readFileSync } from 'node:fs';
 import { MySqlProtocolClient } from 'mysql-protocol';
 
+const password = process.env.MYSQL_PASSWORD;
+if (password === undefined) throw new Error('Set MYSQL_PASSWORD');
+
 const client = await MySqlProtocolClient.connect({
   host: '127.0.0.1',
   user: 'app',
-  password: 'secret',
+  password,
   database: 'app',
   ssl: { ca: readFileSync('./mysql-ca.pem') },
 });
