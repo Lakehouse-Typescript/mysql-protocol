@@ -51,8 +51,9 @@ Values are converted by column type:
 | `BINARY`, `VARBINARY`, `BLOB`, `BIT` | `Buffer` |
 | `DECIMAL`, `DATE`, `DATETIME`, `TIMESTAMP`, `TIME`, and all others | `string` |
 
-`DECIMAL` stays text to keep every digit, and dates because MySQL sends no time
-zone. Set `decoders` when connecting to change a type:
+The client preserves `DECIMAL` as text to retain every digit. It also returns
+dates as text because MySQL omits the time zone. Set `decoders` when connecting
+to customize a type.
 
 ```ts
 import { MySqlColumnType, MySqlProtocolClient } from 'mysql-protocol';
@@ -66,8 +67,24 @@ const client = await MySqlProtocolClient.connect({
 });
 ```
 
-Prepared statements have `executeRows()`. Two columns with the same name are an
-error; rename one with `AS`.
+Prepared statements have `executeRows()`. Give each column a distinct name with
+`AS` when reading objects.
+
+## Read typed rows by position
+
+Use `queryArrays()` to keep both columns of a join with matching names.
+The same conversions and custom decoders apply to each position.
+
+```ts
+const pairs = await client.queryArrays<[number, number]>(
+  'SELECT users.id, orders.id FROM users JOIN orders ON orders.user_id = users.id',
+);
+for (const [userId, orderId] of pairs) console.log(userId, orderId);
+```
+
+Pools and leased connections also offer `queryArrays()`. For a prepared
+statement, use `statement.executeArrays(parameters)`. To convert one existing
+result, pass it to `decodeRowArrays(result, decoders)`.
 
 ## Run queries
 
@@ -116,8 +133,8 @@ how many each connection keeps, 32 by default, and `0` turns this off. The clien
 prepares again after `SET`, `USE`, `selectDatabase()`, and `resetConnection()`,
 because a statement keeps the settings it was prepared with.
 
-Integers between 2^53 and 2^64 must be `bigint` or text, because a `number` cannot
-hold them exactly. Larger numbers are sent as `DOUBLE`.
+Use `bigint` or text to preserve exact integers from 2^53 through 2^64 − 1.
+Larger numbers are sent as `DOUBLE`.
 
 ## Handle errors
 
@@ -138,10 +155,10 @@ try {
 
 An error without a common name has a `code` such as `ERRNO_1836`.
 
-A connection that breaks fails its running calls with `CR_SERVER_LOST`, and later
-ones with `CR_SERVER_GONE_ERROR`. A value whose bytes are not valid text in the
-character set of its column fails only its own query, with
-`ER_CANNOT_CONVERT_STRING`; read such a column with `decodeValuesAs: 'buffer'`.
+A disconnect reports `CR_SERVER_LOST` for active calls and
+`CR_SERVER_GONE_ERROR` for later calls. A text decoding error reports
+`ER_CANNOT_CONVERT_STRING` for the affected query alone. Use
+`decodeValuesAs: 'buffer'` to read the original bytes.
 
 ## Set message limits
 
@@ -162,8 +179,8 @@ const events = await client.queryRows('SELECT * FROM events WHERE day = ?', {
 
 When the signal aborts, the call rejects with the signal's reason, and the client
 sends `KILL QUERY` over a second connection. The connection stays open and can
-run the next query. If the second connection fails, the client closes the first
-one instead. A call that is still waiting for earlier work is never sent.
+run the next query. If the cancellation connection fails, the client closes
+the original connection. Queued calls cancelled before dispatch stay local.
 `connect()`, `prepare()`, `pool.connect()`, and `startBinlogReplication()` accept
 a signal too.
 
@@ -262,8 +279,8 @@ such as `SET character_set_results`, and the client follows them.
 `resetConnection()` restores the configured `characterSet`.
 
 `client.database` is the current default database, also after `USE`. It is
-`undefined` when a server does not report what `USE` selected, for example with
-`session_track_schema = OFF`. `selectDatabase()` always works.
+`undefined` when the server omits schema changes from its response, for example
+with `session_track_schema = OFF`. `selectDatabase()` tracks either mode.
 
 Other session methods include `selectDatabase()`, `changeUser()`,
 `setMultiStatements()`, `ping()`, `statistics()`, `debug()`, and `listFields()`.
@@ -277,7 +294,7 @@ passwords.
   trusted certificates. Pass TLS options such as `ca` through `ssl` when the
   server uses a private certificate authority.
 - `ssl: 'prefer'` tries TLS over TCP and opens a fresh plaintext connection if
-  the server does not advertise TLS. A socket connection uses `socketPath`
+  the server advertises plaintext only. A socket connection uses `socketPath`
   directly. For deliberately unverified TLS, pass
   `ssl: { rejectUnauthorized: false }` explicitly.
 - Authentication supports `mysql_native_password`, `caching_sha2_password`,
@@ -298,7 +315,7 @@ server can read. The upload streams with backpressure.
 Set `multiStatements: true` when connecting, or call `setMultiStatements(true)`
 after connecting if the capability was advertised. The server must also enable
 multi-statement support. `query()` and `queryStream()` return results in server
-order. Multi-statement text queries use no positional parameters.
+order. Use positional parameters only with single statements.
 
 Set `foundRows: true` to receive matched-row counts for updates. The default
 reports rows changed.

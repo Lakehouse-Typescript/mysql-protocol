@@ -61,7 +61,7 @@ import {
 } from './protocol/index.js';
 import type { OkPacket } from './protocol/index.js';
 import { MySqlLongData } from './types.js';
-import { decodeRows, rowDecoder, type MySqlRow, type MySqlValueDecoders } from './values.js';
+import { decodeRowArrays, decodeRows, rowDecoder, type MySqlRow, type MySqlValueDecoders } from './values.js';
 import { iterate } from './iterate.js';
 import { packageVersion } from './version.js';
 import type {
@@ -316,7 +316,12 @@ export class MySqlProtocolClient {
    * const users = await client.queryRows<{ id: number; name: string | null }>('SELECT id, name FROM users WHERE id = ?', [42]);
    */
   async queryRows<Row extends object = MySqlRow>(sql: string, parameters?: readonly MySqlParameter[] | MySqlQueryOptions): Promise<Row[]> {
-    return firstRows<Row>(await this.query(sql, parameters), this.options.decoders);
+    return firstRows(await this.query(sql, parameters), decodeRows<Row>, this.options.decoders);
+  }
+
+  /** Reads the first result set as typed arrays, retaining columns with the same name. */
+  async queryArrays<Row extends readonly unknown[] = unknown[]>(sql: string, parameters?: readonly MySqlParameter[] | MySqlQueryOptions): Promise<Row[]> {
+    return firstRows(await this.query(sql, parameters), decodeRowArrays<Row>, this.options.decoders);
   }
 
   /** Prepares `sql` unless an earlier call left the statement on the server, and runs it, as one operation. */
@@ -1901,9 +1906,13 @@ function normalizeQueryOptions(
   };
 }
 
-function firstRows<Row extends object>(results: readonly MySqlQueryResult[], decoders?: MySqlValueDecoders): Row[] {
+function firstRows<Row>(
+  results: readonly MySqlQueryResult[],
+  decode: (result: MySqlQueryResult, decoders?: MySqlValueDecoders) => Row[],
+  decoders?: MySqlValueDecoders,
+): Row[] {
   const result = results.find((candidate) => candidate.columns.length > 0 || candidate.metadataAvailable === false);
-  return result === undefined ? [] : decodeRows<Row>(result, decoders);
+  return result === undefined ? [] : decode(result, decoders);
 }
 
 function validateParameterValue(value: unknown, label: string): asserts value is MySqlParameter {
@@ -2363,7 +2372,12 @@ export class MySqlPreparedStatement {
 
   /** Runs the statement and returns the rows of its first result set as objects, like `client.queryRows()`. */
   async executeRows<Row extends object = MySqlRow>(parameters: readonly MySqlParameter[] | MySqlQueryOptions = []): Promise<Row[]> {
-    return firstRows<Row>(await this.execute(parameters), this.operations.decoders);
+    return firstRows(await this.execute(parameters), decodeRows<Row>, this.operations.decoders);
+  }
+
+  /** Reads the first result set by position, like `client.queryArrays()`. */
+  async executeArrays<Row extends readonly unknown[] = unknown[]>(parameters: readonly MySqlParameter[] | MySqlQueryOptions = []): Promise<Row[]> {
+    return firstRows(await this.execute(parameters), decodeRowArrays<Row>, this.operations.decoders);
   }
 
   /** Closes the open cursor and drops data already sent for long parameters. */

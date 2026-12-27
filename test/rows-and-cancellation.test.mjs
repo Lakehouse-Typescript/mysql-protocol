@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { createMySqlProtocolServer, MySqlColumnFlag, MySqlColumnType, MySqlError, MySqlProtocolClient, MySqlProtocolPool } from '../dist/index.js';
+import { createMySqlProtocolServer, decodeRowArrays, MySqlColumnFlag, MySqlColumnType, MySqlError, MySqlProtocolClient, MySqlProtocolPool } from '../dist/index.js';
 import { value, withClient, withServer } from '../testing/helpers.mjs';
 
 const typed = {
@@ -39,6 +39,35 @@ test('queryRows returns objects with JavaScript values, for text and prepared qu
 test('queryRows refuses two columns of one name', () =>
   withServer({ execute: () => ({ columns: [{ name: 'a', type: MySqlColumnType.Long }, { name: 'a', type: MySqlColumnType.Long }], rows: [[1, 2]] }) }, (connection) =>
     withClient(connection, (client) => assert.rejects(client.queryRows('SELECT 1 a, 2 a'), { code: 'ER_DUP_FIELDNAME' }))));
+
+test('typed arrays preserve positions and per-column conversions for repeated names', () =>
+  withServer({ execute: () => ({ ...typed, columns: typed.columns.map((column) => ({ ...column, name: 'v' })) }) }, async (connection) => {
+    const expected = [[9007199254740993n, 3, '1.50', { a: 1 }, Buffer.from([0, 255]), 'x'], [1n, null, null, null, null, null]];
+    await withClient(connection, async (client) => {
+      assert.deepEqual(await client.queryArrays('SELECT 1'), expected);
+      assert.deepEqual(await client.queryArrays('SELECT ?', [1]), expected);
+      const statement = await client.prepare('SELECT ?');
+      try {
+        assert.deepEqual(await statement.executeArrays([1]), expected);
+      } finally {
+        await statement.close();
+      }
+      const [raw] = await client.query('SELECT 1');
+      assert.equal(decodeRowArrays(raw, { [MySqlColumnType.NewDecimal]: Number })[0][2], 1.5);
+      assert.equal(raw.rows[0][2], '1.50');
+      assert.throws(() => decodeRowArrays({ ...raw, metadataAvailable: false }), MySqlError);
+    });
+    const pool = new MySqlProtocolPool(connection);
+    try {
+      const signal = AbortSignal.abort(new Error('cancelled before checkout'));
+      await assert.rejects(pool.withConnection(() => assert.fail('unexpected lease'), { signal }), signal.reason);
+      await assert.rejects(pool.queryArrays('SELECT 1', { signal }), signal.reason);
+      assert.equal(pool.totalCount, 0);
+      assert.deepEqual(await pool.queryArrays('SELECT 1'), expected);
+    } finally {
+      await pool.end();
+    }
+  }));
 
 test('leaving a row loop early stops the query and keeps the connection', async () => {
   let stopped = false;

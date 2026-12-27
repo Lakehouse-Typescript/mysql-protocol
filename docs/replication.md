@@ -25,8 +25,8 @@ for await (const event of stream) {
 }
 ```
 
-`decodeBinlogRows()` needs the names of the columns, which MySQL does not log by
-default; see [Read row changes](#read-row-changes).
+Supply column names to `decodeBinlogRows()` when using MySQL’s default
+binlog metadata. See [Read row changes](#read-row-changes).
 
 Choose a `serverId` that is unique among replication clients connected to the
 source. Provide the source's current binlog filename and position to resume
@@ -67,8 +67,9 @@ deleted. Each change has a `type`, a `schema`, and a `table`, with the row in
 give an empty array, and a compressed transaction gives the changes of all its
 events.
 
-By default, MySQL logs no column names. Either set `binlog_row_metadata = FULL` on
-the server, or describe the table yourself:
+MySQL’s default binlog metadata omits column names. To decode named fields,
+set `binlog_row_metadata = FULL` on the server or supply the table definition
+when decoding.
 
 ```ts
 const changes = decodeBinlogRows(event, {
@@ -79,12 +80,12 @@ const changes = decodeBinlogRows(event, {
 ```
 
 List every column in the order of the table's definition. `labels` are the values
-of an `ENUM` or `SET` column; without them, such a column gives its number. MySQL
-5.7 also does not log which integers are `unsigned` and which `characterSet` a text
-column has, so describe these too: text of an unknown character set stays a
+of an `ENUM` or `SET` column. Omit labels to get the numeric value. With MySQL
+5.7, specify `unsigned` for unsigned integers and `characterSet` for text to
+supplement the logged metadata. Text with an unknown character set stays a
 `Buffer`.
 
-`TIMESTAMP` values are text in UTC, because the log has no session time zone. With
+`TIMESTAMP` values use UTC text, independent of the session time zone. With
 `binlog_row_image = MINIMAL`, rows contain only the logged columns. For JSON updates, configure MySQL to log complete values
 by leaving `PARTIAL_JSON` out of `binlog_row_value_options`.
 

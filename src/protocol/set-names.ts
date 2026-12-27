@@ -28,9 +28,11 @@ function readFirstWord(sql: string): string {
 function skipCommentsAndSpace(sql: string): number {
   let position = 0;
   for (;;) {
-    while (/[\s(]/.test(sql[position] ?? '')) position += 1;
+    while (sql[position] === ' ' || /[\s(]/.test(sql[position] ?? '')) position += 1;
     let end: number;
-    if (sql.startsWith('/*', position) && !/^M?!/.test(sql.slice(position + 2, position + 4))) {
+    if (sql.startsWith('/*', position)) {
+      // Executable comments can contain the first statement keyword.
+      if (sql[position + 2] === '!' || sql.startsWith('M!', position + 2)) return position;
       end = sql.indexOf('*/', position + 2) + 2;
       if (end === 1) return sql.length;
     } else if (sql[position] === '#' || (sql.startsWith('--', position) && /^\s?$/.test(sql[position + 2] ?? ''))) {

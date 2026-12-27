@@ -79,6 +79,10 @@ export class MySqlProtocolPoolConnection {
     return this.track(() => this.client.queryRows<Row>(sql, parameters));
   }
 
+  async queryArrays<Row extends readonly unknown[] = unknown[]>(sql: string, parameters?: readonly MySqlParameter[] | MySqlQueryOptions): Promise<Row[]> {
+    return this.track(() => this.client.queryArrays<Row>(sql, parameters));
+  }
+
   /**
    * Reads the rows of the first result set as they arrive, as objects like `queryRows()` returns.
    * Leaving the loop early stops the query and keeps the connection. Use another
@@ -352,12 +356,7 @@ export class MySqlProtocolPool {
     sql: string,
     parameters?: readonly MySqlParameter[] | MySqlQueryOptions,
   ): Promise<readonly MySqlQueryResult[]> {
-    const connection = await this.connect(callOptions(parameters));
-    try {
-      return await connection.query(sql, parameters);
-    } finally {
-      if (!connection.isReleased) connection.release();
-    }
+    return this.withConnection((connection) => connection.query(sql, parameters), callOptions(parameters));
   }
 
   /**
@@ -393,12 +392,12 @@ export class MySqlProtocolPool {
 
   /** Runs SQL on any free connection and returns its rows as objects, like `client.queryRows()`. */
   async queryRows<Row extends object = MySqlRow>(sql: string, parameters?: readonly MySqlParameter[] | MySqlQueryOptions): Promise<Row[]> {
-    const connection = await this.connect(callOptions(parameters));
-    try {
-      return await connection.queryRows<Row>(sql, parameters);
-    } finally {
-      if (!connection.isReleased) connection.release();
-    }
+    return this.withConnection((connection) => connection.queryRows<Row>(sql, parameters), callOptions(parameters));
+  }
+
+  /** Reads typed rows by position on any free connection. */
+  async queryArrays<Row extends readonly unknown[] = unknown[]>(sql: string, parameters?: readonly MySqlParameter[] | MySqlQueryOptions): Promise<Row[]> {
+    return this.withConnection((connection) => connection.queryArrays<Row>(sql, parameters), callOptions(parameters));
   }
 
   /**
@@ -458,8 +457,11 @@ export class MySqlProtocolPool {
    * Runs `operation` with one connection and returns it afterwards, also when `operation` throws. Returning it rolls back an open
    * transaction. The connection is closed if it is broken, or if a call on it is still running.
    */
-  async withConnection<T>(operation: (connection: MySqlProtocolPoolConnection) => T | Promise<T>): Promise<T> {
-    const connection = await this.connect();
+  async withConnection<T>(
+    operation: (connection: MySqlProtocolPoolConnection) => T | Promise<T>,
+    options?: MySqlCallOptions,
+  ): Promise<T> {
+    const connection = await this.connect(options);
     try {
       return await operation(connection);
     } catch (cause) {

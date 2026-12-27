@@ -41,6 +41,22 @@ export function decodeRows<Row extends object = MySqlRow>(
   return result.rows.map(rowDecoder<Row>(result, decoders));
 }
 
+/** Decode each column by position. Repeated column names are preserved. */
+export function decodeRowArrays<Row extends readonly unknown[] = unknown[]>(
+  result: Pick<MySqlQueryResult, 'columns' | 'rows' | 'metadataAvailable'>,
+  decoders: MySqlValueDecoders = {},
+): Row[] {
+  if (result.metadataAvailable === false) {
+    throw new MySqlError('Typed rows require column metadata. Read raw values with query()');
+  }
+  const readers = result.columns.map((column) => createValueReader(column, decoders));
+  return result.rows.map((row) => {
+    const values = new Array<unknown>(readers.length);
+    for (let i = 0; i < readers.length; i++) values[i] = readers[i]!(row[i] ?? null);
+    return values as unknown as Row;
+  });
+}
+
 export function rowDecoder<Row extends object>(
   { columns, metadataAvailable }: Pick<MySqlQueryResult, 'columns' | 'metadataAvailable'>,
   decoders: MySqlValueDecoders = {},

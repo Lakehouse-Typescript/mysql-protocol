@@ -54,7 +54,7 @@ The `execute` callback receives a `MySqlQueryExecution`:
   connection attributes, connection ID, TLS state, and server status flags.
 - `signal` is aborted when the client disconnects, or when the same user stops the
   query with `KILL QUERY` and its connection ID. The server answers that command
-  itself; for an ID it does not know, the command reaches `execute`.
+  itself for active IDs and forwards other IDs to `execute`.
 - `foundRowsRequested` and `multiStatementsEnabled` report negotiated session
   behavior.
 
@@ -95,8 +95,8 @@ their own digits. A custom `describe`
 callback is useful when parameter counts depend on session `sql_mode`.
 
 String result values follow each column's `characterSet` metadata, which
-defaults to the active session collation. JSON for a session that is not UTF-8 has
-other characters than ASCII as `\uXXXX`. `Uint8Array` values preserve their
+defaults to the active session collation. Sessions using other encodings than
+UTF-8 escape non-ASCII JSON characters as `\uXXXX`. `Uint8Array` values preserve their
 bytes. `true` and `false` are sent as 1 and 0. JavaScript `Date` values use UTC fields and MySQL `DATE`/`DATETIME` years
 1000–9999. SQL date/time strings preserve their supplied fields and
 microseconds.
@@ -120,7 +120,7 @@ microseconds.
 The server tracks schema changes from `COM_INIT_DB` and connection resets.
 `onConnect`, `onResetConnection`, and `onClose` let the application coordinate
 its own session state. `onError` receives protocol or callback errors and the
-session context when it is available. A client that only disconnects is no error.
+session context when it is available. The server treats a client disconnect as a normal close.
 
 Rows are sent in blocks of up to 64 KiB. Rows of an async iterable that delivers
 them slowly leave at once.
@@ -137,8 +137,8 @@ execution, call `execution.requestLocalInfile(filename, onChunk)` to receive
 the requested file as byte chunks. The client chooses the available source
 through its `localInfile` callback.
 
-Commands without a handler, and those that this package does not know, fail with an
-error and leave the client connected.
+Unknown commands and commands lacking a handler return an error while keeping the
+client connected.
 
 Set `replicateBinlog` to provide raw binary log events to replication clients.
 Each event includes its 19-byte common header and any event checksum. The

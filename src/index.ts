@@ -4,7 +4,7 @@ export { MySqlPreparedStatement, MySqlProtocolClient } from './client.js';
 export { MySqlProtocolPool, MySqlProtocolPoolConnection } from './pool.js';
 export { createMySqlProtocolServer, MySqlProtocolServer } from './server.js';
 export { MySqlLongData } from './types.js';
-export { decodeRows } from './values.js';
+export { decodeRowArrays, decodeRows } from './values.js';
 export type { MySqlRow, MySqlValueDecoder, MySqlValueDecoders } from './values.js';
 export * from './protocol/index.js';
 export * from './replication/index.js';

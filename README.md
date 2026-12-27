@@ -4,9 +4,7 @@ Build MySQL wire protocol clients and servers in TypeScript with connection pool
 
 Node.js 22.15.0+ · [`mysql-protocol` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
-[Quick start](#connect-and-run-a-query) · [Features](https://github.com/Lakehouse-Typescript/mysql-protocol/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](LICENSE)
-
-Requires Node.js 22.15 or newer.
+[Quick start](#connect-and-run-a-query) · [Connection pools](#scope-a-pool-and-its-leases) · [Features](https://github.com/Lakehouse-Typescript/mysql-protocol/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](LICENSE)
 
 ## Install
 
@@ -16,9 +14,10 @@ npm install mysql-protocol
 
 ## Connect and run a query
 
-Use a TLS-enabled MySQL server on loopback. Set the connection details
-to your local account and save its trusted CA certificate as `mysql-ca.pem`.
-For a fresh `app` database, create a sample row in the MySQL shell.
+The example uses a TLS-enabled MySQL server at `127.0.0.1`, an `app` database
+and a user named `app` with read access. Save the trusted CA certificate as
+`mysql-ca.pem`. In a fresh database, create this sample row from the MySQL shell
+using an account with table creation and insert privileges.
 
 ```sql
 CREATE TABLE app.users (id INT PRIMARY KEY, name VARCHAR(80) NOT NULL);
@@ -59,8 +58,13 @@ try {
 The client supports text and prepared queries, row streaming, connection pools,
 TLS, compression, and the `mysql_native_password`, `caching_sha2_password`,
 and `sha256_password` authentication plugins. `queryRows()` returns objects
-with numbers, `bigint` values, and parsed JSON; `query()` returns every result
+with numbers, `bigint` values, and parsed JSON. `query()` returns every result
 set of a command with exact text values by position.
+
+For joins with repeated column names, use `client.queryArrays<[number, number]>(sql)`
+or `pool.queryArrays(sql)`. Each row keeps the original column order and the same
+value conversions as `queryRows()`. Prepared statements offer `executeArrays()`.
+Use `decodeRowArrays(result, decoders)` to convert a result you already have.
 
 ## Guides
 
@@ -103,7 +107,7 @@ The same pattern works with `PostgresProtocolPool` from `postgres-protocol`.
 
 ## Reuse a pool after a query error
 
-Run this with a local MySQL server and set `MYSQL_USER` and `MYSQL_PASSWORD` for a test account. Each call leases the single connection. The second call can acquire it after the first query fails and the third can acquire it after an early return.
+Run this with a local MySQL server and set `MYSQL_USER` and `MYSQL_PASSWORD` for a test account. Each call leases the single connection. The second call acquires it after the first query reports a SQL error. The third acquires it after an early return.
 
 ```ts
 import { MySqlError, MySqlProtocolPool } from "mysql-protocol";

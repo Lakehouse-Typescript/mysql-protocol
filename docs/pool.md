@@ -25,8 +25,11 @@ try {
 }
 ```
 
-`pool.queryRows()`, `pool.query()` and `pool.queryStream()` acquire a connection, run the operation,
-and return the connection to the pool.
+`pool.queryRows()`, `pool.queryArrays()`, `pool.query()` and `pool.queryStream()` acquire a connection,
+run the operation, and return the connection to the pool. Use `queryArrays()` to
+read [typed rows by position](client.md#read-typed-rows-by-position).
+Pass `{ signal }` as the second argument to `pool.withConnection(callback, { signal })`
+to cancel the wait for a lease. The callback controls its own queries once it starts.
 
 ## Repeat a parameterized query
 
@@ -39,7 +42,7 @@ const results = await pool.executeMany('SELECT name FROM users WHERE id = ?', [[
 console.log(results[0]?.[0]?.rows);
 ```
 
-An empty batch uses no connection. A parameter count mismatch stops the batch
+An empty batch skips connection checkout. A parameter count mismatch stops the batch
 before any execution. A server error or cancellation stops further executions.
 Earlier writes can already be committed. For atomic writes, use a transaction
 inside `withConnection()`. Keep batches small enough to hold the results in memory.
@@ -83,8 +86,9 @@ session-specific data outside MySQL can call `resetConnection()` explicitly.
 Reset clears session state and invalidates prepared statements. It takes one round
 trip after each lease, or two with compression or after a change of the database.
 
-MySQL cannot go back to having no default database. In a pool without `database`,
-a connection that selected one is therefore closed after its lease.
+Selecting a default database persists for the lifetime of a MySQL connection.
+When a pool omits `database`, it closes any connection that selected one at the
+end of its lease. The next lease starts with the pool’s original settings.
 
 Prepared statement handles belong to their lease and are invalidated when the
 lease is released. If a lease changes user, the pool restores its configured
