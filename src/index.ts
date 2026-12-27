@@ -53,3 +53,4 @@ export type {
   MySqlSessionContext,
   MySqlStatementDescription,
 } from './types.js';
+export { isMySqlError } from './error-catalog.js';
