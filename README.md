@@ -126,6 +126,13 @@ await read("skip");
 console.log(await read("read"));
 ```
 
+## Narrow caught errors
+
+Import `isMySqlError` from `mysql-protocol/errors` to narrow a caught value.
+`isMySqlError(error, 'ER_DUP_ENTRY')` checks the class and the exact
+`code`. Pass several values to handle a group, or just the error to
+match the whole class.
+
 ## Development
 
 ```sh
