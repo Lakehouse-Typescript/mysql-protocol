@@ -1,5 +1,6 @@
 import { MySqlError } from './errors.js';
 import { MySqlPreparedStatement, MySqlProtocolClient } from './client.js';
+import { normalizeQueryOptions } from './query-options.js';
 import type { MySqlRow, MySqlValueDecoders } from './values.js';
 import type {
   MySqlCallOptions,
@@ -109,7 +110,8 @@ export class MySqlProtocolPoolConnection {
     options?: MySqlQueryStreamOptions,
   ): AsyncGenerator<Row, void, undefined> | Promise<readonly MySqlQuerySummary[]> {
     if (typeof second === 'function') return this.track(() => this.client.queryStream(sql, second, options));
-    return this.trackLoop(() => this.client.queryStream<Row>(sql, second));
+    const query = normalizeQueryOptions(second);
+    return this.trackLoop(() => this.client.queryStream<Row>(sql, query));
   }
 
   async prepare(sql: string, options?: MySqlCallOptions): Promise<MySqlPreparedStatement> {
@@ -356,7 +358,8 @@ export class MySqlProtocolPool {
     sql: string,
     parameters?: readonly MySqlParameter[] | MySqlQueryOptions,
   ): Promise<readonly MySqlQueryResult[]> {
-    return this.withConnection((connection) => connection.query(sql, parameters), callOptions(parameters));
+    const query = normalizeQueryOptions(parameters);
+    return this.withConnection((connection) => connection.query(sql, query), query);
   }
 
   /**
@@ -368,20 +371,25 @@ export class MySqlProtocolPool {
     batches: readonly (readonly MySqlParameter[])[],
     options: MySqlCallOptions = {},
   ): Promise<readonly (readonly MySqlQueryResult[])[]> {
-    options.signal?.throwIfAborted();
+    const { signal } = options;
+    signal?.throwIfAborted();
     if (batches.length === 0) return [];
-    const connection = await this.connect(options);
+    const queries = Array.from(batches, (parameters) => {
+      if (!Array.isArray(parameters)) throw new TypeError('Each batch entry must be an array of parameters');
+      return normalizeQueryOptions({ parameters, signal });
+    });
+    const connection = await this.connect({ signal });
     try {
-      const statement = await connection.prepare(sql, options);
+      const statement = await connection.prepare(sql, { signal });
       // Check every arity before executing the first statement.
-      for (const parameters of batches) {
+      for (const { parameters } of queries) {
         if (parameters.length !== statement.parameterCount) {
           throw new RangeError(`Prepared statement expects ${statement.parameterCount} parameters but received ${parameters.length}`);
         }
       }
       const results: (readonly MySqlQueryResult[])[] = [];
-      for (const parameters of batches) {
-        results.push(await statement.execute({ parameters, signal: options.signal }));
+      for (const query of queries) {
+        results.push(await statement.execute(query));
       }
       return results;
     } finally {
@@ -392,12 +400,14 @@ export class MySqlProtocolPool {
 
   /** Runs SQL on any free connection and returns its rows as objects, like `client.queryRows()`. */
   async queryRows<Row extends object = MySqlRow>(sql: string, parameters?: readonly MySqlParameter[] | MySqlQueryOptions): Promise<Row[]> {
-    return this.withConnection((connection) => connection.queryRows<Row>(sql, parameters), callOptions(parameters));
+    const query = normalizeQueryOptions(parameters);
+    return this.withConnection((connection) => connection.queryRows<Row>(sql, query), query);
   }
 
   /** Reads typed rows by position on any free connection. */
   async queryArrays<Row extends readonly unknown[] = unknown[]>(sql: string, parameters?: readonly MySqlParameter[] | MySqlQueryOptions): Promise<Row[]> {
-    return this.withConnection((connection) => connection.queryArrays<Row>(sql, parameters), callOptions(parameters));
+    const query = normalizeQueryOptions(parameters);
+    return this.withConnection((connection) => connection.queryArrays<Row>(sql, query), query);
   }
 
   /**
@@ -425,7 +435,7 @@ export class MySqlProtocolPool {
     second?: readonly MySqlParameter[] | MySqlQueryOptions | ((row: MySqlQueryStreamRow) => void | Promise<void>),
     options?: MySqlQueryStreamOptions,
   ): AsyncGenerator<Row, void, undefined> | Promise<readonly MySqlQuerySummary[]> {
-    return typeof second === 'function' ? this.streamRows(sql, second, options) : this.iterateRows<Row>(sql, second);
+    return typeof second === 'function' ? this.streamRows(sql, second, options) : this.iterateRows<Row>(sql, normalizeQueryOptions(second));
   }
 
   private async streamRows(
@@ -433,9 +443,10 @@ export class MySqlProtocolPool {
     onRow: (row: MySqlQueryStreamRow) => void | Promise<void>,
     options: MySqlQueryStreamOptions | undefined,
   ): Promise<readonly MySqlQuerySummary[]> {
-    const connection = await this.connect(options);
+    const query = normalizeQueryOptions(options);
+    const connection = await this.connect(query);
     try {
-      return await connection.queryStream(sql, onRow, options);
+      return await connection.queryStream(sql, onRow, query);
     } finally {
       if (!connection.isReleased) connection.release();
     }
@@ -443,11 +454,11 @@ export class MySqlProtocolPool {
 
   private async *iterateRows<Row extends object>(
     sql: string,
-    parameters: readonly MySqlParameter[] | MySqlQueryOptions | undefined,
+    query: MySqlQueryOptions,
   ): AsyncGenerator<Row, void, undefined> {
-    const connection = await this.connect(callOptions(parameters));
+    const connection = await this.connect(query);
     try {
-      yield* connection.queryStream<Row>(sql, parameters);
+      yield* connection.queryStream<Row>(sql, query);
     } finally {
       if (!connection.isReleased) connection.release();
     }
@@ -716,10 +727,6 @@ function validateTimeout(value: number, name: string): void {
   if (!Number.isSafeInteger(value) || value < 0 || value > 0x7fff_ffff) {
     throw new RangeError(`${name} must be between 0 and 2147483647`);
   }
-}
-
-function callOptions(parameters: readonly MySqlParameter[] | MySqlQueryOptions | undefined): MySqlCallOptions | undefined {
-  return parameters !== undefined && 'signal' in parameters ? parameters : undefined;
 }
 
 function poolClosedError(): MySqlError {

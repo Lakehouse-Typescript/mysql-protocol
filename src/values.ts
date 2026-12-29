@@ -28,6 +28,25 @@ const defaultDecoders: MySqlValueDecoders = {
   [MySqlColumnType.Json]: (text) => JSON.parse(text),
 };
 
+// Node 22.15 includes JSON source text and raw primitives, ahead of the ES2024 type definitions.
+const { rawJSON } = JSON as JSON & { rawJSON(source: string): object };
+
+/**
+ * A JSON column decoder that preserves numeric tokens through JSON.stringify.
+ * Unsafe integers and numbers whose spelling would change become JSON.rawJSON values.
+ * Use with `decoders: { [MySqlColumnType.Json]: decodeLosslessJson }`.
+ */
+export function decodeLosslessJson(text: string): unknown {
+  // Short integers retain every digit. Skip the reviver walk unless a token can need it.
+  if (!/-0|\d[.eE]|\d{16}/.test(text)) return JSON.parse(text);
+  return JSON.parse(text, (_key, value, context?: { source: string }) => {
+    if (typeof value !== 'number') return value;
+    const source = context!.source;
+    if ((Number.isInteger(value) && !Number.isSafeInteger(value)) || String(value) !== source) return rawJSON(source);
+    return value;
+  });
+}
+
 /**
  * Turns the positional rows of a query result into objects keyed by column name.
  *
@@ -100,7 +119,8 @@ function createValueReader(column: MySqlResultColumn, decoders: MySqlValueDecode
   };
 }
 
-/** Numbers, dates and JSON are labelled as binary although they are text. Bytes of JSON are taken for UTF-8. */
+/** Numbers, dates and JSON can be labelled as binary even though their values are text. */
 function textCharacterSet(column: MySqlResultColumn): number {
+  if (column.jsonCharacterSet !== undefined) return column.jsonCharacterSet;
   return column.characterSet === MYSQL_BINARY_COLLATION_ID ? MYSQL_UTF8MB4_BINARY_COLLATION_ID : column.characterSet;
 }

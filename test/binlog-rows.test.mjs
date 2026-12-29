@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { decodeBinlogRows, MySqlBinlogDecoder, MySqlColumnType } from '../dist/index.js';
+import { decodeBinlogRows, decodeLosslessJson, MySqlBinlogDecoder, MySqlColumnType } from '../dist/index.js';
 
 const { events } = JSON.parse(readFileSync(new URL('fixtures/binlog-rows.json', import.meta.url), 'utf8'));
 const decodeAll = (options, change = (event) => event) => {
@@ -36,6 +36,11 @@ test('decoders of the caller replace the default ones', () => {
   const [{ after }] = decodeAll({ decoders: { [MySqlColumnType.NewDecimal]: Number, [MySqlColumnType.Json]: (text) => text } });
   assert.equal(after.price, -1234567890.05);
   assert.equal(after.doc, '{"a":[1,-2.5,"漢",null,true],"big":9007199254740991}');
+});
+
+test('lossless JSON preserves the scale of a decimal from the binary log', () => {
+  const [, , update] = decodeAll({ decoders: { [MySqlColumnType.Json]: decodeLosslessJson } });
+  assert.equal(JSON.stringify(update.after.doc.sum), '12.50');
 });
 
 test('a log without column names needs a description of the table', () => {

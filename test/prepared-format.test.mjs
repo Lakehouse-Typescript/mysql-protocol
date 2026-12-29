@@ -65,3 +65,29 @@ test('floating-point metadata preserves fractions unless a scale is specified', 
     assert.deepEqual(decodeBinaryRow(encodeBinaryRow([35.25, 35.25], columns), columns), ['35.25', '35']);
   }
 });
+
+test('fixed-scale binary floats match MySQL text at ties and beyond the shortest decimal', () => {
+  const columns = [
+    column(MySqlColumnType.Float, 4), column(MySqlColumnType.Float, 4),
+    column(MySqlColumnType.Double, 2), column(MySqlColumnType.Double, 2),
+    column(MySqlColumnType.Double, 6), column(MySqlColumnType.Double, 20),
+    column(MySqlColumnType.Double, 18), column(MySqlColumnType.Double, 2, MySqlColumnFlag.ZeroFill, 7),
+    column(MySqlColumnType.Double, 2), column(MySqlColumnType.Double, 0),
+  ];
+  const packet = encodeBinaryRow([
+    35008.78125, -382444.90625, 1.125, 1.375, 51086888741.70184,
+    0.1, 1e-8, 0.125, 2.675, 2.5,
+  ], columns);
+  assert.deepEqual(decodeBinaryRow(packet, columns), [
+    '35008.7812', '-382444.9062', '1.12', '1.38', '51086888741.701840',
+    '0.10000000000000000000', '0.000000010000000000', '0000.12', '2.67', '2',
+  ]);
+});
+
+test('FLOAT rounds ties to an even sixth digit on both sides of the decimal point', () => {
+  const inputs = [35008.25, -35008.25, 35008.75, 1.015625, 123.0625, 1000005, 1000015, 12345050];
+  const columns = inputs.map(() => column(MySqlColumnType.Float));
+  assert.deepEqual(decodeBinaryRow(encodeBinaryRow(inputs, columns), columns), [
+    '35008.2', '-35008.2', '35008.8', '1.01562', '123.062', '1000000', '1000020', '12345000',
+  ]);
+});

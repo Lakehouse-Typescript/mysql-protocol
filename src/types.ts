@@ -155,6 +155,8 @@ export interface MySqlProtocolClientOptions {
 
 export interface MySqlResultColumn extends ColumnDefinition {
   readonly index: number;
+  /** Session collation of buffered JSON bytes when the wire column reports the binary collation. */
+  readonly jsonCharacterSet?: number;
 }
 
 export interface MySqlQueryResult {

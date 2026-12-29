@@ -70,6 +70,28 @@ const client = await MySqlProtocolClient.connect({
 Prepared statements have `executeRows()`. Give each column a distinct name with
 `AS` when reading objects.
 
+## Keep exact numbers inside JSON
+
+The default JSON decoder uses `JSON.parse`. For a receipt, event, or other
+document that you plan to serialize again, use `decodeLosslessJson` to keep
+the digits and scale of each number.
+
+```ts
+import { decodeLosslessJson, MySqlColumnType, MySqlProtocolClient } from 'mysql-protocol';
+
+const decoders = { [MySqlColumnType.Json]: decodeLosslessJson };
+const client = await MySqlProtocolClient.connect({ user: 'app', decoders });
+const [row] = await client.queryRows('SELECT doc FROM receipts WHERE id = ?', [42]);
+console.log(JSON.stringify(row.doc)); // {"id":18446744073709551615,"price":12.50}
+```
+
+Ordinary numbers stay JavaScript numbers. Unsafe integers and numbers whose
+spelling would change, such as `12.50`, become `JSON.rawJSON` values.
+`JSON.stringify` writes them as numeric tokens. Use `JSON.isRawJSON(value)`
+to recognize one and `value.rawJSON` to read its digits as text.
+The same `decoders` work with pools, prepared statements and
+`decodeBinlogRows(event, { decoders })`.
+
 ## Read typed rows by position
 
 Use `queryArrays()` to keep both columns of a join with matching names.
@@ -126,6 +148,11 @@ await client.query('SELECT ?', {
 
 Attributes can also be an array of `{ name, value }` entries. The server must
 negotiate query attributes for them to be sent.
+
+The client and pool capture parameters and attributes when you call a query
+or prepared statement method. You can immediately reuse the array, change a
+`Date`, or refill a byte buffer. This also applies when you create a row
+iterator. Text uses the session character set in effect when the query runs.
 
 A query with parameters leaves its prepared statement on the server, so that the
 next one with the same SQL needs one round trip less. `statementCacheSize` sets
@@ -220,8 +247,10 @@ await client.query('INSERT INTO images (data) VALUES (?)', [image]);
 ```
 
 Sources can be a `Uint8Array`, a string, or an iterable or async iterable of
-string or byte chunks. String sources default to text; byte sources default to
-binary.
+string or byte chunks. Strings default to text and bytes default to binary.
+The client copies inline bytes and arrays of chunks when you submit the call.
+For large inputs, pass a generator or stream to produce chunks as the query
+runs. The client joins UTF-16 surrogate pairs split across adjacent string chunks.
 
 ## Stream query rows
 

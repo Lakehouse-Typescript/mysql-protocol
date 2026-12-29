@@ -30,14 +30,15 @@ test('real server: text and prepared results agree on column formatting', { skip
     await client.query(
       'CREATE TEMPORARY TABLE protocol_format_check (' +
       'n INT(6) UNSIGNED ZEROFILL, f FLOAT, fixed_f FLOAT(16,4), ' +
-      'fixed_d DOUBLE(16,6), y YEAR, dt DATETIME(3), tm TIME(4), raw_data VARBINARY(8))',
+      'fixed_d DOUBLE(32,6), y YEAR, dt DATETIME(3), tm TIME(4), raw_data VARBINARY(8))',
     );
     await client.query(
-      'INSERT INTO protocol_format_check VALUES (?, ?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO protocol_format_check VALUES (?, ?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?, ?)',
       [12, '1.2345678', '0.1', '12.25', 2024, '2024-02-29 00:00:00',
         '00:00:00', Buffer.from([0, 255]),
        0, '0.1', '1.2346', '0.125', 0, '2024-02-29 12:34:56.120',
-        '-27:04:05.1200', null],
+        '-27:04:05.1200', null,
+       1, '35008.25', '35008.78125', '51086888741.70184', null, null, null, null],
     );
     const [text] = await client.query('SELECT * FROM protocol_format_check ORDER BY n');
     const statement = await client.prepare('SELECT * FROM protocol_format_check ORDER BY n');
@@ -254,3 +255,26 @@ test('real server: decoded row events equal the rows of a query', {
   }
   assert.deepEqual(inserted.map(({ type, after }) => ({ type, after })), [1, 0].map((index) => ({ type: 'insert', after: rows.sort((a, b) => a.id < b.id ? -1 : 1)[index] })));
 }));
+
+test('real server: queued inserts keep every submitted date and binary field', { skip: !enabled }, async () => {
+  const client = await MySqlProtocolClient.connect(options());
+  try {
+    await client.query('CREATE TEMPORARY TABLE queued_rows (n INT, d DATETIME(3), raw_data BINARY(4))');
+    const insert = await client.prepare('INSERT INTO queued_rows VALUES (?, ?, ?)');
+    const row = [0, new Date(0), Buffer.alloc(4)];
+    const writes = [];
+    const expected = [];
+    for (let i = 0; i < 12; i++) {
+      row[0] = i;
+      row[1].setTime(Date.UTC(2024, 1, 29, 12, 0, 0, i));
+      row[2].writeUInt32BE(i);
+      expected.push([i, row[1].toISOString().replace('T', ' ').slice(0, -1), Buffer.from(row[2])]);
+      writes.push(insert.execute(row));
+    }
+    await Promise.all(writes);
+    await insert.close();
+    assert.deepEqual(await client.queryArrays('SELECT * FROM queued_rows ORDER BY n'), expected);
+  } finally {
+    await client.close();
+  }
+});

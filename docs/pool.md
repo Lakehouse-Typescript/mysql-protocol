@@ -42,6 +42,9 @@ const results = await pool.executeMany('SELECT name FROM users WHERE id = ?', [[
 console.log(results[0]?.[0]?.rows);
 ```
 
+The pool captures all rows when you call `executeMany()`, including dates and
+byte buffers. You can reuse the input arrays while the batch waits for a connection.
+
 An empty batch skips connection checkout. A parameter count mismatch stops the batch
 before any execution. A server error or cancellation stops further executions.
 Earlier writes can already be committed. For atomic writes, use a transaction

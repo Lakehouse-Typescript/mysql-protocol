@@ -15,6 +15,7 @@ import {
   getCollationIdOfCharacterSet,
   getMySqlCharacterSetCollation,
   MYSQL_ASCII_COLLATION_ID,
+  MYSQL_BINARY_COLLATION_ID,
 } from './protocol/charset.js';
 import { createCellReader, createTextRowReader, isUnreadableValueError } from './protocol/cells.js';
 import { readSessionChanges, type SessionChanges } from './protocol/session-state.js';
@@ -52,6 +53,7 @@ import {
   isEofPacket,
   isSupportedMySqlCharacterSet,
   MySqlCommand,
+  MySqlColumnType,
   MySqlCapability,
   MySqlCursorType,
   MySqlSetOption,
@@ -63,6 +65,7 @@ import type { OkPacket } from './protocol/index.js';
 import { MySqlLongData } from './types.js';
 import { decodeRowArrays, decodeRows, rowDecoder, type MySqlRow, type MySqlValueDecoders } from './values.js';
 import { iterate } from './iterate.js';
+import { normalizeQueryOptions, type NormalizedQueryOptions } from './query-options.js';
 import { packageVersion } from './version.js';
 import type {
   MySqlFieldValue,
@@ -298,7 +301,7 @@ export class MySqlProtocolClient {
       throw new TypeError('Query text cannot contain a zero byte');
     }
     const queryOptions = normalizeQueryOptions(parameters);
-    const parameterValues = queryOptions.parameters ?? [];
+    const parameterValues = queryOptions.parameters;
     if (parameterValues.length > 0) {
       return this.runPrepared(sql, queryOptions, (id) => this.executeStatementOnQueue(id, parameterValues, queryOptions.attributes));
     }
@@ -1621,7 +1624,14 @@ export class MySqlProtocolClient {
     for (let index = 0; index < columnCount; index += 1) {
       const packet = this.channel.tryReadPacket() ?? await this.channel.readPacket();
       this.throwOnError(packet);
-      columns.push(Object.freeze({ ...decodeColumnDefinition(packet, this.resultCharacterSet), index }));
+      const column = decodeColumnDefinition(packet, this.resultCharacterSet);
+      // MySQL labels JSON as binary even when its bytes use the session character set.
+      // A buffered result may be decoded after the session changes.
+      const bufferedJson = this.options.decodeValuesAs === 'buffer' &&
+        column.type === MySqlColumnType.Json && column.characterSet === MYSQL_BINARY_COLLATION_ID;
+      columns.push(Object.freeze(bufferedJson
+        ? { ...column, index, jsonCharacterSet: this.resultCharacterSet }
+        : { ...column, index }));
     }
     return Object.freeze(columns);
   }
@@ -1853,59 +1863,6 @@ function buildClientCapabilities(options: MySqlProtocolClientOptions, requestTls
   return capabilities >>> 0;
 }
 
-type NormalizedQueryOptions = MySqlQueryOptions & { readonly parameters: readonly MySqlParameter[] };
-
-function normalizeQueryOptions(
-  input?: readonly MySqlParameter[] | MySqlQueryOptions,
-): NormalizedQueryOptions {
-  if (input === undefined) {
-    return { parameters: [] };
-  }
-  if (Array.isArray(input)) {
-    return { parameters: input };
-  }
-  if (input === null || typeof input !== 'object' ||
-    (Object.getPrototypeOf(input) !== Object.prototype && Object.getPrototypeOf(input) !== null)) {
-    throw new TypeError('Query options must be an object or an array of parameters');
-  }
-  const options = input as MySqlQueryOptions;
-  const parameters = options.parameters ?? [];
-  if (!Array.isArray(parameters)) {
-    throw new TypeError('Query parameters must be an array');
-  }
-  const attributes = options.attributes;
-  if (attributes !== undefined) {
-    const entries = Array.isArray(attributes)
-      ? attributes.map((attribute) => {
-          if (attribute === null || typeof attribute !== 'object') {
-            throw new TypeError('Query attributes must contain named values');
-          }
-          return [attribute.name, attribute.value] as const;
-        })
-      : attributes !== null && typeof attributes === 'object' &&
-        (Object.getPrototypeOf(attributes) === Object.prototype || Object.getPrototypeOf(attributes) === null)
-        ? Object.entries(attributes)
-        : undefined;
-    if (entries === undefined) {
-      throw new TypeError('Query attributes must be a record or an array of named values');
-    }
-    for (const [name, value] of entries) {
-      if (typeof name !== 'string') {
-        throw new TypeError('Query attribute names must be strings');
-      }
-      validateParameterValue(value, 'Query attribute values');
-    }
-  }
-  if (options.signal !== undefined && !(options.signal instanceof AbortSignal)) {
-    throw new TypeError('signal must be an AbortSignal');
-  }
-  return {
-    parameters,
-    ...(attributes === undefined ? {} : { attributes }),
-    ...(options.signal === undefined ? {} : { signal: options.signal }),
-  };
-}
-
 function firstRows<Row>(
   results: readonly MySqlQueryResult[],
   decode: (result: MySqlQueryResult, decoders?: MySqlValueDecoders) => Row[],
@@ -1913,14 +1870,6 @@ function firstRows<Row>(
 ): Row[] {
   const result = results.find((candidate) => candidate.columns.length > 0 || candidate.metadataAvailable === false);
   return result === undefined ? [] : decode(result, decoders);
-}
-
-function validateParameterValue(value: unknown, label: string): asserts value is MySqlParameter {
-  if (value === null || typeof value === 'string' || typeof value === 'number' || typeof value === 'bigint' ||
-    typeof value === 'boolean' || value instanceof Date || value instanceof Uint8Array || value instanceof MySqlLongData) {
-    return;
-  }
-  throw new TypeError(`${label} must use supported MySQL parameter values`);
 }
 
 function getNegotiatedCompression(capabilities: number): 'zlib' | 'zstd' | undefined {
@@ -2314,15 +2263,20 @@ async function* toLongDataIterable(source: MySqlLongDataSource): AsyncGenerator<
     yield source;
     return;
   }
-  if (source !== null && typeof source === 'object' && Symbol.asyncIterator in source) {
-    yield* source as AsyncIterable<string | Uint8Array>;
-    return;
+  // A producer can split a UTF-16 pair across string chunks. Carry just the high surrogate.
+  let pending = '';
+  for await (const chunk of source) {
+    if (typeof chunk !== 'string') {
+      if (pending && chunk.byteLength > 0) throw new RangeError('A byte chunk interrupts a UTF-16 surrogate pair');
+      yield chunk;
+      continue;
+    }
+    const text = pending + chunk;
+    const last = text.charCodeAt(text.length - 1);
+    pending = last >= 0xd800 && last <= 0xdbff ? text.slice(-1) : '';
+    yield pending ? text.slice(0, -1) : text;
   }
-  if (source !== null && typeof source === 'object' && Symbol.iterator in source) {
-    yield* source as Iterable<string | Uint8Array>;
-    return;
-  }
-  throw new TypeError('Prepared long data sources must be text, bytes, or an iterable of chunks');
+  if (pending) yield pending;
 }
 
 /** What a prepared statement needs from the connection that prepared it. */
@@ -2404,8 +2358,9 @@ export class MySqlPreparedStatement {
     fetchSize?: number,
   ): AsyncGenerator<Row, void, undefined> | Promise<readonly MySqlQuerySummary[]> {
     if (typeof first === 'function') return this.streamRows(first, parameters, fetchSize);
-    const options: MySqlPreparedStatementStreamOptions = first === undefined ? {} : isParameterList(first) ? { parameters: first } : first;
-    return iterateRows((onRow, signal) => this.streamRows(onRow, { ...options, signal }), options.signal, this.operations.decoders);
+    const options = normalizeQueryOptions(first);
+    const size = first === undefined || isParameterList(first) ? undefined : first.fetchSize;
+    return iterateRows((onRow, signal) => this.streamRows(onRow, { ...options, signal }, size), options.signal, this.operations.decoders);
   }
 
   private async streamRows(

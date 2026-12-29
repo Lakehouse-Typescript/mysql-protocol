@@ -1,6 +1,6 @@
-# MySQL Protocol — TypeScript wire client and server for Node.js
+# MySQL Protocol
 
-Connect to MySQL, pool connections or stream changes from the binary log. The server API lets MySQL clients query your own database engine over the classic wire protocol.
+Use the MySQL wire protocol from either end of a connection. The Node.js client runs queries, pools connections and streams binary log changes. The server API lets MySQL clients query your own database engine.
 
 Node.js 22.15+ · [`mysql-protocol` on npm](https://www.npmjs.com/package/mysql-protocol) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/mysql-protocol/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
@@ -8,26 +8,26 @@ Node.js 22.15+ · [`mysql-protocol` on npm](https://www.npmjs.com/package/mysql-
 
 ## Quick start
 
+Install the package in your Node.js project.
+
 ```sh
 npm install mysql-protocol
 ```
 
 ## Connect and run a query
 
-The example uses a TLS-enabled MySQL server at `127.0.0.1`, an `app` database
-and a user named `app` with read access. Save the trusted CA certificate as
-`mysql-ca.pem`. In a fresh database, create this sample row from the MySQL shell
-using an account with table creation and insert privileges.
+This example connects to MySQL over TLS at `127.0.0.1:3306`. You’ll need an `app` database, an `app` user with read access and the trusted CA certificate in `mysql-ca.pem`.
+
+In a fresh `app` database, create the sample row from the MySQL shell. Use an account with permission to create tables and insert rows.
 
 ```sql
 CREATE TABLE app.users (id INT PRIMARY KEY, name VARCHAR(80) NOT NULL);
 INSERT INTO app.users (id, name) VALUES (42, 'Ada');
 ```
 
-The lookup below prints `Ada`. The primary key also makes the same query
-suitable for looking up one row in a larger table. Set `MYSQL_PASSWORD`
-in the current shell, save this as `query.mts` next to the CA file, and run
-`node --experimental-strip-types query.mts`.
+Set `MYSQL_PASSWORD` in your shell and save the code as `query.mts` beside `mysql-ca.pem`.
+
+Run `node --experimental-strip-types query.mts`. The client looks up user `42` and prints `Ada`.
 
 ```ts
 import { readFileSync } from 'node:fs';

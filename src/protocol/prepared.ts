@@ -953,18 +953,50 @@ function formatZeroFill(value: string, column: MySqlResultColumn): string {
   return value.padStart(column.columnLength, '0');
 }
 
-export function formatBinaryFloat(value: number, decimals: number, singlePrecision: boolean): string {
-  if (!Number.isFinite(value)) return String(value);
-  if (decimals <= 30) {
-    if (Math.abs(value) >= 1e16) {
-      const [mantissa = '', exponentText = '0'] = Math.abs(value).toExponential().split('e');
-      const integer = mantissa.replace('.', '').padEnd(Number(exponentText) + 1, '0');
-      return `${value < 0 ? '-' : ''}${integer}${decimals === 0 ? '' : `.${'0'.repeat(decimals)}`}`;
-    }
-    return value.toFixed(decimals);
+/** MySQL's my_fcvt pads the shortest decimal that reads back as the same value. */
+function formatFixedFloat(value: number, decimals: number): string {
+  const [mantissa = '', exponent = '0'] = Math.abs(value).toExponential().split('e');
+  const digits = mantissa.replace('.', '');
+  const point = Number(exponent) + 1;
+  if (digits.length - point <= decimals) {
+    const whole = point <= 0 ? '0' : digits.slice(0, point).padEnd(point, '0');
+    const fraction = point < 0 ? '0'.repeat(-point) + digits : digits.slice(point);
+    return (value < 0 ? '-' : '') + whole + (decimals === 0 ? '' : '.' + fraction.padEnd(decimals, '0'));
   }
 
-  const rounded = singlePrecision ? Number(value.toPrecision(6)) : value;
+  return roundHalfEven(value, decimals, value.toFixed(decimals));
+}
+
+// MySQL rounds exact ties to even. Correct JavaScript's rounding only when
+// the last digit went up to an odd number. For a nonnegative scale, multiplying
+// by 2^(scale + 1) detects midpoints exactly because powers of five are odd.
+function roundHalfEven(value: number, scale: number, rounded: string): string {
+  const last = Number(rounded.at(-1));
+  if (last % 2 === 0) return rounded;
+  const magnitude = Math.abs(value);
+  const tie = scale >= 0
+    ? (magnitude * 2 ** (scale + 1)) % 2 === 1
+    : magnitude % 10 ** -scale === 10 ** -scale / 2;
+  return tie ? rounded.slice(0, -1) + String(last - 1) : rounded;
+}
+
+/** MySQL displays a FLOAT with six significant digits when the column has no fixed scale. */
+function roundSinglePrecision(value: number): number {
+  const rounded = value.toPrecision(6);
+  const exponent = rounded.indexOf('e');
+  if (exponent < 0) {
+    const point = rounded.indexOf('.');
+    return Number(roundHalfEven(value, point < 0 ? 0 : rounded.length - point - 1, rounded));
+  }
+  const scale = 5 - Number(rounded.slice(exponent + 1));
+  return Number(roundHalfEven(value, scale, rounded.slice(0, exponent)) + rounded.slice(exponent));
+}
+
+export function formatBinaryFloat(value: number, decimals: number, singlePrecision: boolean): string {
+  if (!Number.isFinite(value)) return String(value);
+  if (decimals <= 30) return formatFixedFloat(value, decimals);
+
+  const rounded = singlePrecision ? roundSinglePrecision(value) : value;
   if (rounded === 0) return '0';
   // In this range JavaScript and MySQL write the same digits.
   const magnitude = Math.abs(rounded);
