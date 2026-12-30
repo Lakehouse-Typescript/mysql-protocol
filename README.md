@@ -2,7 +2,7 @@
 
 Use the MySQL wire protocol from either end of a connection. The Node.js client runs queries, pools connections and streams binary log changes. The server API lets MySQL clients query your own database engine.
 
-Node.js 22.15+ · [`mysql-protocol` on npm](https://www.npmjs.com/package/mysql-protocol) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/mysql-protocol/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`mysql-protocol` on npm](https://www.npmjs.com/package/mysql-protocol) · [Quick start](#quick-start) · [Next step](#keep-duplicate-column-names) · [Features](https://github.com/Lakehouse-Typescript/mysql-protocol/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 <a id="install"></a>
 
@@ -60,6 +60,10 @@ try {
 ## Reuse a pooled connection
 
 [Release a connection and run the next query](docs/recipes.md#reuse-a-pool-after-a-query-error). Use the [pool guide](docs/pool.md) for limits and timeouts.
+
+## Keep duplicate column names
+
+Use positional results when a query gives two columns the same label. The [database cache example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/independent-packages.md#cache-database-rows) preserves both fields along with an unsigned 64-bit ID, decimal text and binary data.
 
 ## Guides
 
