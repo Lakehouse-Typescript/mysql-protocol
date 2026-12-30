@@ -64,6 +64,36 @@ async iterable. For an update, return values such as `affectedRows`, `insertId`,
 array of result sets when the client and server negotiate multi-statement
 support.
 
+## Serve a Trino or DuckDB result
+
+`toMySqlResult` accepts `{ columns, rows }` from `trino-typescript` or
+`duckdb-typescript`. Columns have a `name` and SQL `type`. Rows can be
+positional arrays or objects keyed by column name. The adapter reads an
+async source on demand and keeps the schema for an empty result.
+
+These callbacks serve a fixed report using a Trino `QueryManager` named
+`queries` and an application session. Pass them to `createMySqlProtocolServer`.
+
+```ts
+import { toMySqlColumns, toMySqlResult } from 'mysql-protocol';
+
+const fields = [{ name: 'id', type: 'BIGINT' }];
+const report = {
+  describe: () => ({ columns: toMySqlColumns(fields) }),
+  execute: async ({ signal }: { signal: AbortSignal }) =>
+    toMySqlResult(await queries.stream('SELECT id FROM orders', session, { signal })),
+};
+```
+
+For DuckDB, return `toMySqlResult(await db.query('SELECT id FROM orders'))`.
+Use `bigint` for wide integers, strings for decimals and `Uint8Array` for bytes.
+Dates use UTC for JavaScript `Date` values. Local timestamps support up to six
+fractional digits. Cast nested values to `VARCHAR` in the query for text output.
+
+MySQL receives signed and unsigned integer flags, exact `DECIMAL` values and
+`DATETIME` for timestamps. For mysql2, use `supportBigNumbers: true`,
+`bigNumberStrings: true` and `dateStrings: true` to keep every digit.
+
 ## Fail a query
 
 Throw a `MySqlError` to report a failure. Its `code` is MySQL's name for the

@@ -3,6 +3,8 @@ export type { MySqlErrorCode, MySqlErrorOptions } from './errors.js';
 export { MySqlPreparedStatement, MySqlProtocolClient } from './client.js';
 export { MySqlProtocolPool, MySqlProtocolPoolConnection } from './pool.js';
 export { createMySqlProtocolServer, MySqlProtocolServer } from './server.js';
+export { toMySqlColumns, toMySqlResult } from './sql-result.js';
+export type { SqlColumn, SqlResult } from './sql-rows.js';
 export { MySqlLongData } from './types.js';
 export { decodeLosslessJson, decodeRowArrays, decodeRows } from './values.js';
 export type { MySqlRow, MySqlValueDecoder, MySqlValueDecoders } from './values.js';
