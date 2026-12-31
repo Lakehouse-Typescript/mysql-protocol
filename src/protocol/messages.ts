@@ -1,5 +1,6 @@
 import { MySqlError, MySqlProtocolError } from '../errors.js';
 import { BufferReader, BufferWriter } from './codec.js';
+import { formatFloat, formatZeroFill, toWireFloat } from './numeric.js';
 import { hasCapability, MySqlCapability } from './capabilities.js';
 import {
   decodeMySqlString,
@@ -723,6 +724,9 @@ export function decodeErrorPacket(payload: Buffer, characterSet = 45, capabiliti
   });
 }
 
+const DEFAULT_COLUMN_LENGTH = 1024;
+const FLOAT_NOT_FIXED = 31;
+
 export function encodeColumnDefinition(column: ColumnDefinitionOptions, characterSet = 45): Buffer {
   const writer = new BufferWriter();
   const type = column.type ?? MySqlColumnType.VarString;
@@ -752,10 +756,10 @@ export function encodeColumnDefinition(column: ColumnDefinitionOptions, characte
     .writeLengthEncodedBytes(encodeMySqlString(column.originalName ?? column.name, characterSet))
     .writeLengthEncodedInteger(0x0c)
     .writeUInt16LE(columnCharacterSet)
-    .writeUInt32LE(column.columnLength ?? 1024)
+    .writeUInt32LE(column.columnLength ?? DEFAULT_COLUMN_LENGTH)
     .writeUInt8(column.type ?? MySqlColumnType.VarString)
     .writeUInt16LE(column.flags ?? 0)
-    .writeUInt8(column.decimals ?? (type === MySqlColumnType.Float || type === MySqlColumnType.Double ? 31 : 0))
+    .writeUInt8(column.decimals ?? (type === MySqlColumnType.Float || type === MySqlColumnType.Double ? FLOAT_NOT_FIXED : 0))
     .writeUInt16LE(0);
   return writer.toBuffer();
 }
@@ -824,10 +828,45 @@ export function toWireValue(value: string | number | bigint | boolean | Date | U
   return value;
 }
 
+type TextColumn = Pick<ColumnDefinitionOptions, 'characterSet' | 'type' | 'flags' | 'decimals' | 'columnLength'> &
+  { readonly name?: string };
+
+function formatTextNumber(input: number | bigint | boolean, column: TextColumn | undefined): string {
+  const value = typeof input === 'boolean' ? Number(input) : input;
+  if (column === undefined) {
+    return String(value);
+  }
+  const { type, flags = 0 } = column;
+  let text: string;
+  switch (type) {
+    case MySqlColumnType.Float:
+    case MySqlColumnType.Double: {
+      const single = type === MySqlColumnType.Float;
+      const stored = toWireFloat(value, single, (flags & MySqlColumnFlag.Unsigned) !== 0);
+      text = formatFloat(stored, column.decimals ?? FLOAT_NOT_FIXED, single);
+      break;
+    }
+    case MySqlColumnType.Year:
+      return String(value).padStart(4, '0');
+    case MySqlColumnType.Tiny:
+    case MySqlColumnType.Short:
+    case MySqlColumnType.Int24:
+    case MySqlColumnType.Long:
+    case MySqlColumnType.LongLong:
+      text = String(value);
+      break;
+    default:
+      return String(value);
+  }
+  return (flags & MySqlColumnFlag.ZeroFill) === 0
+    ? text
+    : formatZeroFill(text, column.columnLength ?? DEFAULT_COLUMN_LENGTH);
+}
+
 export function encodeTextRow(
   values: readonly (string | number | bigint | boolean | Date | Uint8Array | null)[],
   characterSet = 45,
-  columns?: readonly (Pick<ColumnDefinitionOptions, 'characterSet' | 'type'> & { readonly name?: string })[],
+  columns?: readonly TextColumn[],
 ): Buffer {
   if (columns !== undefined && columns.length !== values.length) {
     throw new MySqlProtocolError('Text row column metadata does not match its values');
@@ -835,16 +874,14 @@ export function encodeTextRow(
   const writer = new BufferWriter();
   for (let index = 0; index < values.length; index += 1) {
     const value = values[index];
+    const column = columns?.[index];
     if (value === null) {
       writer.writeUInt8(0xfb);
     } else if (value instanceof Uint8Array) {
       writer.writeLengthEncodedBytes(value);
-    } else if (typeof value === 'number' || typeof value === 'bigint') {
-      writer.writeLengthEncodedUtf8(String(value));
-    } else if (typeof value === 'boolean') {
-      writer.writeLengthEncodedUtf8(value ? '1' : '0');
+    } else if (typeof value === 'number' || typeof value === 'bigint' || typeof value === 'boolean') {
+      writer.writeLengthEncodedUtf8(formatTextNumber(value, column));
     } else {
-      const column = columns?.[index];
       if (typeof value !== 'string' && !(value instanceof Date)) {
         throw new TypeError(`Result column ${column === undefined ? index + 1 : `"${column.name ?? index + 1}"`} has an unsupported value of type ${typeof value}; use null for a missing value`);
       }

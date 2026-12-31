@@ -14,6 +14,8 @@ const columns = [
   { name: 'label', type: 'varchar(10)' },
   { name: 'missing', type: 'integer' },
   { name: 'ratio', type: 'DOUBLE' },
+  { name: 'sample', type: 'REAL' },
+  { name: 'weight', type: 'FLOAT' },
 ];
 const row = [
   -9223372036854775808n,
@@ -26,6 +28,8 @@ const row = [
   'Zürich',
   null,
   1.5,
+  35008.25,
+  Math.fround(0.1),
 ];
 
 test('SQL results retain metadata, wide integers, dates and bytes over text and prepared queries', () =>
@@ -47,26 +51,31 @@ test('SQL results retain metadata, wide integers, dates and bytes over text and 
         const [empty] = await client.query('empty');
         assert.deepEqual(
           empty.columns.map((c) => c.type),
-          [8, 8, 246, 10, 12, 1, 252, 253, 3, 5],
+          [8, 8, 246, 10, 12, 1, 252, 253, 3, 5, 4, 4],
         );
         assert.equal(empty.columns[1].flags & MySqlColumnFlag.Unsigned, MySqlColumnFlag.Unsigned);
         assert.equal(empty.columns[2].decimals, 6);
         assert.deepEqual(empty.rows, []);
-        for (const params of [undefined, []]) {
-          assert.deepEqual(await client.queryArrays('report', params), [
-            [
-              -9223372036854775808n,
-              18446744073709551615n,
-              '-0.000012',
-              '1999-12-31',
-              '1999-12-31 23:59:59.999999',
-              0,
-              Buffer.from([0, 255]),
-              'Zürich',
-              null,
-              1.5,
-            ],
-          ]);
+        const expected = [[
+          -9223372036854775808n,
+          18446744073709551615n,
+          '-0.000012',
+          '1999-12-31',
+          '1999-12-31 23:59:59.999999',
+          0,
+          Buffer.from([0, 255]),
+          'Zürich',
+          null,
+          1.5,
+          35008.2,
+          0.1,
+        ]];
+        const statement = await client.prepare('report');
+        try {
+          assert.deepEqual(await statement.executeArrays(), expected);
+          assert.deepEqual(await client.queryArrays('report'), expected);
+        } finally {
+          await statement.close();
         }
       }),
   ));

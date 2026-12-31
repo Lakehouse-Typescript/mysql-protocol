@@ -3,7 +3,7 @@ import { createCellReader } from '../protocol/cells.js';
 import { isSupportedMySqlCharacterSet, MYSQL_BINARY_COLLATION_ID, MYSQL_UTF8MB4_BINARY_COLLATION_ID } from '../protocol/charset.js';
 import { BufferReader } from '../protocol/codec.js';
 import { MySqlColumnFlag, MySqlColumnType } from '../protocol/messages.js';
-import { formatBinaryFloat } from '../protocol/prepared.js';
+import { formatFloat } from '../protocol/numeric.js';
 import type { MySqlResultColumn } from '../types.js';
 import { rowDecoder, type MySqlRow, type MySqlValueDecoders } from '../values.js';
 import {
@@ -374,8 +374,8 @@ function createReader(
     };
     case MySqlColumnType.Long: return unsigned ? (reader) => String(reader.readUInt32LE()) : (reader) => String(reader.readInt32LE());
     case MySqlColumnType.LongLong: return unsigned ? (reader) => String(reader.readUInt64LE()) : (reader) => String(reader.readInt64LE());
-    case MySqlColumnType.Float: return (reader) => formatBinaryFloat(reader.readFloatLE(), 31, true);
-    case MySqlColumnType.Double: return (reader) => formatBinaryFloat(reader.readDoubleLE(), 31, false);
+    case MySqlColumnType.Float: return (reader) => formatFloat(reader.readFloatLE(), 31, true);
+    case MySqlColumnType.Double: return (reader) => formatFloat(reader.readDoubleLE(), 31, false);
     case MySqlColumnType.NewDecimal: {
       const length = getBinaryDecimalLength(size, scale);
       return (reader) => readBinaryDecimal(reader.readBytes(length), size, scale);

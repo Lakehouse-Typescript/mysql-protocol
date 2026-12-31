@@ -64,6 +64,15 @@ async iterable. For an update, return values such as `affectedRows`, `insertId`,
 array of result sets when the client and server negotiate multi-statement
 support.
 
+For numeric values, text queries and prepared statements use the same display
+rules. Set `decimals` on a `FLOAT` or `DOUBLE` column for a fixed number of
+fractional digits. Without a fixed scale, `FLOAT` displays up to six significant
+digits. For example, `35008.25` displays as `35008.2`. Use `DOUBLE` for more
+precision. For zero padding, set `MySqlColumnFlag.ZeroFill` and specify the
+display width in `columnLength`. Numeric `YEAR` values use four digits.
+Text queries preserve strings and bytes supplied by the handler for numeric
+columns.
+
 ## Serve a Trino or DuckDB result
 
 `toMySqlResult` accepts `{ columns, rows }` from `trino-typescript` or
@@ -118,10 +127,8 @@ other error is sent as `Internal server error`, so its text stays on the server.
 ## Describe prepared statements
 
 Use `describe` to provide parameter and result metadata for prepared
-statements. It can return `parameterTypes` and `columns`; the server uses
-`VAR_STRING` for result columns whose type is omitted. Set `decimals` on a
-`FLOAT` or `DOUBLE` column for a fixed number of digits; without it, values keep
-their own digits. A custom `describe`
+statements. It can return `parameterTypes` and `columns`. The server uses
+`VAR_STRING` for result columns whose type is omitted. A custom `describe`
 callback is useful when parameter counts depend on session `sql_mode`.
 
 String result values follow each column's `characterSet` metadata, which

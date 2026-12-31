@@ -15,6 +15,7 @@ import {
   toSessionJson,
 } from './charset.js';
 import { createCellReader } from './cells.js';
+import { formatFloat, formatZeroFill, toWireFloat } from './numeric.js';
 import { MySqlColumnFlag, MySqlColumnType, MySqlCommand, MySqlCursorType, toWireValue, type ColumnDefinitionOptions } from './messages.js';
 
 export { isBinaryColumn } from './cells.js';
@@ -647,14 +648,9 @@ function writeBinaryValue(
     return;
   }
   if (type === MySqlColumnType.Float || type === MySqlColumnType.Double) {
-    const number = toFiniteNumber(value);
-    if (unsigned && number < 0) {
-      throw new RangeError('Unsigned floating-point result cannot be negative');
-    }
-    if (type === MySqlColumnType.Float) {
-      if (!Number.isFinite(Math.fround(number))) {
-        throw new RangeError('FLOAT result exceeds the representable single-precision range');
-      }
+    const single = type === MySqlColumnType.Float;
+    const number = toWireFloat(value, single, unsigned);
+    if (single) {
       writer.writeFloatLE(number);
     } else {
       writer.writeDoubleLE(number);
@@ -724,20 +720,6 @@ function toBigInt(value: string | number | bigint | Date | Buffer): bigint {
     }
   }
   throw new TypeError('Binary integer result must be a safe number, bigint, or integer string');
-}
-
-function toFiniteNumber(value: string | number | bigint | Date | Buffer): number {
-  if (typeof value !== 'number' && typeof value !== 'string' && typeof value !== 'bigint') {
-    throw new TypeError('Binary floating-point values must be numbers or numeric strings');
-  }
-  if (typeof value === 'string' && value.trim().length === 0) {
-    throw new TypeError('Binary floating-point values must contain a number');
-  }
-  const number = Number(value);
-  if (!Number.isFinite(number)) {
-    throw new RangeError('Binary floating-point values must be finite');
-  }
-  return number;
 }
 
 function readInt24(reader: BufferReader, unsigned: boolean): number {
@@ -896,7 +878,7 @@ function createBinaryValueReader(
   const unsigned = (column.flags & MySqlColumnFlag.Unsigned) !== 0;
   const { decimals, type } = column;
   const numeric = (read: (reader: BufferReader) => string): (reader: BufferReader) => string =>
-    (column.flags & MySqlColumnFlag.ZeroFill) === 0 ? read : (reader) => formatZeroFill(read(reader), column);
+    (column.flags & MySqlColumnFlag.ZeroFill) === 0 ? read : (reader) => formatZeroFill(read(reader), column.columnLength);
   switch (type) {
     case MySqlColumnType.Tiny:
       return numeric(unsigned ? (reader) => String(reader.readUInt8()) : (reader) => String(reader.readInt8()));
@@ -911,9 +893,9 @@ function createBinaryValueReader(
     case MySqlColumnType.LongLong:
       return numeric((reader) => String(unsigned ? reader.readUInt64LE() : reader.readInt64LE()));
     case MySqlColumnType.Float:
-      return numeric((reader) => formatBinaryFloat(reader.readFloatLE(), decimals, true));
+      return numeric((reader) => formatFloat(reader.readFloatLE(), decimals, true));
     case MySqlColumnType.Double:
-      return numeric((reader) => formatBinaryFloat(reader.readDoubleLE(), decimals, false));
+      return numeric((reader) => formatFloat(reader.readDoubleLE(), decimals, false));
     case MySqlColumnType.Null:
       return () => {
         throw new MySqlProtocolError('NULL binary column was not marked in the null bitmap');
@@ -942,76 +924,6 @@ function createBinaryValueReader(
       };
     }
   }
-}
-
-function formatZeroFill(value: string, column: MySqlResultColumn): string {
-  if ((column.flags & MySqlColumnFlag.ZeroFill) === 0) return value;
-  if (column.columnLength > 255) {
-    throw new MySqlProtocolError('Numeric zero-fill width exceeds the MySQL column limit');
-  }
-  if (value.startsWith('-')) return `-${value.slice(1).padStart(Math.max(0, column.columnLength - 1), '0')}`;
-  return value.padStart(column.columnLength, '0');
-}
-
-/** MySQL's my_fcvt pads the shortest decimal that reads back as the same value. */
-function formatFixedFloat(value: number, decimals: number): string {
-  const [mantissa = '', exponent = '0'] = Math.abs(value).toExponential().split('e');
-  const digits = mantissa.replace('.', '');
-  const point = Number(exponent) + 1;
-  if (digits.length - point <= decimals) {
-    const whole = point <= 0 ? '0' : digits.slice(0, point).padEnd(point, '0');
-    const fraction = point < 0 ? '0'.repeat(-point) + digits : digits.slice(point);
-    return (value < 0 ? '-' : '') + whole + (decimals === 0 ? '' : '.' + fraction.padEnd(decimals, '0'));
-  }
-
-  return roundHalfEven(value, decimals, value.toFixed(decimals));
-}
-
-// MySQL rounds exact ties to even. Correct JavaScript's rounding only when
-// the last digit went up to an odd number. For a nonnegative scale, multiplying
-// by 2^(scale + 1) detects midpoints exactly because powers of five are odd.
-function roundHalfEven(value: number, scale: number, rounded: string): string {
-  const last = Number(rounded.at(-1));
-  if (last % 2 === 0) return rounded;
-  const magnitude = Math.abs(value);
-  const tie = scale >= 0
-    ? (magnitude * 2 ** (scale + 1)) % 2 === 1
-    : magnitude % 10 ** -scale === 10 ** -scale / 2;
-  return tie ? rounded.slice(0, -1) + String(last - 1) : rounded;
-}
-
-/** MySQL displays a FLOAT with six significant digits when the column has no fixed scale. */
-function roundSinglePrecision(value: number): number {
-  const rounded = value.toPrecision(6);
-  const exponent = rounded.indexOf('e');
-  if (exponent < 0) {
-    const point = rounded.indexOf('.');
-    return Number(roundHalfEven(value, point < 0 ? 0 : rounded.length - point - 1, rounded));
-  }
-  const scale = 5 - Number(rounded.slice(exponent + 1));
-  return Number(roundHalfEven(value, scale, rounded.slice(0, exponent)) + rounded.slice(exponent));
-}
-
-export function formatBinaryFloat(value: number, decimals: number, singlePrecision: boolean): string {
-  if (!Number.isFinite(value)) return String(value);
-  if (decimals <= 30) return formatFixedFloat(value, decimals);
-
-  const rounded = singlePrecision ? roundSinglePrecision(value) : value;
-  if (rounded === 0) return '0';
-  // In this range JavaScript and MySQL write the same digits.
-  const magnitude = Math.abs(rounded);
-  if (magnitude >= 1e-6 && magnitude < 1e15) return String(rounded);
-  const sign = rounded < 0 ? '-' : '';
-  const [mantissa = '', exponentText = '0'] = Math.abs(rounded).toExponential().split('e');
-  const exponent = Number(exponentText);
-  const digits = mantissa.replace('.', '');
-  if (exponent < -15 || (exponent >= 15 && digits.length <= exponent + 1)) {
-    return `${sign}${mantissa}e${exponent}`;
-  }
-  const point = exponent + 1;
-  if (point <= 0) return `${sign}0.${'0'.repeat(-point)}${digits}`;
-  if (point >= digits.length) return `${sign}${digits.padEnd(point, '0')}`;
-  return `${sign}${digits.slice(0, point)}.${digits.slice(point)}`;
 }
 
 function readBinaryDate(reader: BufferReader): string {

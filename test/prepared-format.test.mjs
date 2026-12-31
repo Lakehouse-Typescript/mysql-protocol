@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { decodeColumnDefinition, encodeColumnDefinition, MySqlColumnFlag, MySqlColumnType } from '../dist/protocol/messages.js';
+import {
+  decodeColumnDefinition, decodeTextRow, encodeColumnDefinition, encodeTextRow, MySqlColumnFlag, MySqlColumnType,
+} from '../dist/protocol/messages.js';
 import { decodeBinaryRow, encodeBinaryRow } from '../dist/protocol/prepared.js';
 
 function column(type, decimals = 31, flags = 0, columnLength = 12) {
   return { type, decimals, flags, columnLength, characterSet: 45 };
 }
 
-test('prepared numeric values follow column precision and zero-fill metadata', () => {
+test('text and prepared numeric values follow column precision and zero-fill metadata', () => {
   const columns = [
     column(MySqlColumnType.Long, 0, MySqlColumnFlag.ZeroFill, 6),
     column(MySqlColumnType.Float),
@@ -15,10 +17,45 @@ test('prepared numeric values follow column precision and zero-fill metadata', (
     column(MySqlColumnType.Double, 6, MySqlColumnFlag.ZeroFill, 12),
     column(MySqlColumnType.Year, 0),
   ];
-  const packet = encodeBinaryRow([12, 1.2345678, 0.1, 12.25, 0], columns);
-  assert.deepEqual(decodeBinaryRow(packet, columns), [
-    '000012', '1.23457', '0.1000', '00012.250000', '0000',
-  ]);
+  const values = [12, 1.2345678, 0.1, 12.25, 0];
+  const expected = ['000012', '1.23457', '0.1000', '00012.250000', '0000'];
+  assert.deepEqual(decodeBinaryRow(encodeBinaryRow(values, columns), columns), expected);
+  assert.deepEqual(decodeTextRow(encodeTextRow(values, 45, columns), columns.length).map(String), expected);
+});
+
+test('text results use the stored FLOAT precision and preserve exact integer digits', () => {
+  const columns = [
+    column(MySqlColumnType.Float, 1),
+    column(MySqlColumnType.Double, 2),
+    { type: MySqlColumnType.Double },
+    column(MySqlColumnType.LongLong, 0, MySqlColumnFlag.ZeroFill, 20),
+    column(MySqlColumnType.Tiny, 0, MySqlColumnFlag.ZeroFill, 3),
+    column(MySqlColumnType.Long, 0, MySqlColumnFlag.ZeroFill, 5),
+  ];
+  const values = [16777217, 1.125, 1e15, 9007199254740993n, true, -12];
+  const expected = ['16777216.0', '1.12', '1e15', '00009007199254740993', '001', '-0012'];
+  const metadata = columns.map((field) => decodeColumnDefinition(encodeColumnDefinition({ name: 'n', ...field })));
+  assert.deepEqual(decodeBinaryRow(encodeBinaryRow(values, columns), metadata), expected);
+  assert.deepEqual(decodeTextRow(encodeTextRow(values, 45, columns), columns.length).map(String), expected);
+});
+
+test('text formatting leaves explicit strings, bytes, NULL and untyped numbers alone', () => {
+  const columns = [column(MySqlColumnType.Double, 2), column(MySqlColumnType.Float), column(MySqlColumnType.Year), {}];
+  const values = ['1.1250', Buffer.from([0, 255]), null, 1.2345678];
+  const expected = [Buffer.from('1.1250'), values[1], null, Buffer.from('1.2345678')];
+  assert.deepEqual(decodeTextRow(encodeTextRow(values, 45, columns), columns.length), expected);
+  assert.deepEqual(decodeTextRow(encodeTextRow(values), columns.length), expected);
+});
+
+test('text and prepared rows reject unrepresentable floating-point numbers', () => {
+  for (const [value, field, reason] of [
+    [1e40, column(MySqlColumnType.Float), /single-precision/],
+    [Infinity, column(MySqlColumnType.Double), /finite/],
+    [-1, column(MySqlColumnType.Float, 31, MySqlColumnFlag.Unsigned), /negative/],
+  ]) {
+    assert.throws(() => encodeBinaryRow([value], [field]), reason);
+    assert.throws(() => encodeTextRow([value], 45, [field]), reason);
+  }
 });
 
 test('prepared temporal values retain the declared fractional precision', () => {
