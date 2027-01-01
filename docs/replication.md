@@ -114,8 +114,8 @@ Call `stream.close()` to end replication and close its connection. Iterating a
 stream with `for await` also ends it when the loop exits early. A connection
 used for replication is dedicated to that stream while it is active.
 
-Set `nonBlocking: true` to request a terminal response when the source has no
-more events. A MySQL source returns an error packet and a MariaDB source
+Set `nonBlocking: true` to request a terminal response at the end of the
+current event stream. A MySQL source returns an error packet and a MariaDB source
 returns EOF. With `serverId: 0`, the stream also ends when the server closes the
 connection after sending the available events.
 

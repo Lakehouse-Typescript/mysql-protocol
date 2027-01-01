@@ -190,7 +190,7 @@ A disconnect reports `CR_SERVER_LOST` for active calls and
 ## Set message limits
 
 `maxMessageBytes` limits what the client sends and accepts, and defaults to 64 MiB.
-A larger statement fails with `ER_NET_PACKET_TOO_LARGE` before anything is sent.
+The client checks the size locally and reports `ER_NET_PACKET_TOO_LARGE` for larger statements.
 `maxPacketBytes` sets a lower limit for what the server sends, such as one row.
 
 ## Cancel a query
@@ -206,7 +206,7 @@ const events = await client.queryRows('SELECT * FROM events WHERE day = ?', {
 
 When the signal aborts, the call rejects with the signal's reason, and the client
 sends `KILL QUERY` over a second connection. The connection stays open and can
-run the next query. If the cancellation connection fails, the client closes
+run the next query. If cancellation encounters a connection error, the client closes
 the original connection. Queued calls cancelled before dispatch stay local.
 `connect()`, `prepare()`, `pool.connect()`, and `startBinlogReplication()` accept
 a signal too.
@@ -295,8 +295,8 @@ inside the callback; the active connection is reading the current result.
 defaults to `45` (`utf8mb4_general_ci`). UTF-8 collations and MySQL `latin1`
 (Windows-1252) collations are supported, including MariaDB UCA 14.0
 `utf8mb3` and `utf8mb4` collations. Query text, prepared values, metadata, and
-result text use the active connection encoding. MySQL replaces characters that this
-encoding lacks with `?`, also in JSON, so prefer the default.
+result text use the active connection encoding. Prefer the default encoding to preserve the full character set.
+MySQL uses `?` for characters outside the active encoding, including in JSON.
 
 `ascii` is supported as well. Text in a column of another character set, which
 only arrives when `character_set_results` is `NULL`, is returned as a `Buffer`.

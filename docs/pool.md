@@ -77,9 +77,9 @@ try {
 ```
 
 Call `connection.release(error)` to close a connection instead of returning it.
-`withConnection()` handles release automatically. When its callback throws, the
-connection returns to the pool as well, which rolls back an open transaction. It
-is closed only if it is broken, or if one of its calls is still running.
+`withConnection()` handles release automatically. When its callback throws, the pool
+rolls back any open transaction. It reuses healthy, idle connections and closes
+those with connection errors or calls still in progress.
 
 ## Connection cleanup
 

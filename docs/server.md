@@ -103,9 +103,11 @@ MySQL receives signed and unsigned integer flags, exact `DECIMAL` values and
 `DATETIME` for timestamps. For mysql2, use `supportBigNumbers: true`,
 `bigNumberStrings: true` and `dateStrings: true` to keep every digit.
 
-## Fail a query
+<a id="fail-a-query"></a>
 
-Throw a `MySqlError` to report a failure. Its `code` is MySQL's name for the
+## Return a query error
+
+Throw a `MySqlError` to return a protocol error. Its `code` is MySQL's name for the
 error, which also sets the error number and SQLSTATE that drivers look at:
 
 ```ts
