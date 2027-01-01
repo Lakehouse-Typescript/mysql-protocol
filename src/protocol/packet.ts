@@ -42,7 +42,7 @@ export function getMinimumCompressedBufferedBytes(maxReadMessageBytes: number, r
     MYSQL_COMPRESSED_PACKET_HEADER_LENGTH + readAheadBytes;
 }
 
-type CompressionAlgorithm = 'zlib' | 'zstd';
+export type CompressionAlgorithm = 'zlib' | 'zstd';
 
 interface CompressionSettings {
   readonly algorithm: CompressionAlgorithm;

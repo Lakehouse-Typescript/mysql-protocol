@@ -56,3 +56,4 @@ export type {
   MySqlStatementDescription,
 } from './types.js';
 export { isMySqlError } from './error-catalog.js';
+export type { CompressionAlgorithm } from './protocol/packet.js';

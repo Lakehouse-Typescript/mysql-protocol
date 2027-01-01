@@ -2,7 +2,7 @@
 
 Use the MySQL wire protocol from either end of a connection. The Node.js client runs queries, pools connections and streams binary log changes. The server API lets MySQL clients query your own database engine.
 
-Node.js 22.15+ · [`mysql-protocol` on npm](https://www.npmjs.com/package/mysql-protocol) · [Quick start](#quick-start) · [Next step](#keep-duplicate-column-names) · [Features](https://github.com/Lakehouse-Typescript/mysql-protocol/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`mysql-protocol` on npm](https://www.npmjs.com/package/mysql-protocol) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [Next step](#keep-duplicate-column-names) · [Features](https://github.com/Lakehouse-Typescript/mysql-protocol/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 <a id="install"></a>
 
@@ -64,6 +64,18 @@ try {
 ## Keep duplicate column names
 
 Use positional results when a query gives two columns the same label. The [database cache example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/independent-packages.md#cache-database-rows) preserves both fields along with an unsigned 64-bit ID, decimal text and binary data.
+
+## Install from source
+
+From the repository root, install this checkout in a temporary project. The last command imports `MySqlProtocolClient` from the archive and prints its name.
+
+```sh
+npm install
+app=$(mktemp -d)
+npm pack --silent --pack-destination "$app"
+npm --prefix "$app" install "$app"/*.tgz
+(cd "$app" && node --input-type=module -e "import { MySqlProtocolClient } from 'mysql-protocol'; console.log(MySqlProtocolClient.name)")
+```
 
 ## Guides
 
