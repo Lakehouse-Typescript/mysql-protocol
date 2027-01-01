@@ -2,13 +2,13 @@
 
 Use the MySQL wire protocol from either end of a connection. The Node.js client runs queries, pools connections and streams binary log changes. The server API lets MySQL clients query your own database engine.
 
-Node.js 22.15+ · [`mysql-protocol` on npm](https://www.npmjs.com/package/mysql-protocol) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [Next step](#keep-duplicate-column-names) · [Features](https://github.com/Lakehouse-Typescript/mysql-protocol/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`mysql-protocol` on npm](https://www.npmjs.com/package/mysql-protocol) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [Keep duplicate column names](#keep-duplicate-column-names) · [Features](https://github.com/Lakehouse-Typescript/mysql-protocol/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 <a id="install"></a>
 
 ## Quick start
 
-Install the package in your Node.js project.
+Install the client, then [connect to MySQL over TLS](#connect-and-run-a-query). The example uses an `app` database, a read-only account and a trusted CA certificate.
 
 ```sh
 npm install mysql-protocol
@@ -67,7 +67,7 @@ Use positional results when a query gives two columns the same label. The [datab
 
 ## Install from source
 
-From the repository root, install this checkout in a temporary project. The last command imports `MySqlProtocolClient` from the archive and prints its name.
+Run these commands from the repository root to test the package in a temporary project. The final command prints `MySqlProtocolClient`, confirming that the installed package exports it.
 
 ```sh
 npm install

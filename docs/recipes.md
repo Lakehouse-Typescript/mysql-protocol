@@ -1,6 +1,8 @@
 # MySQL protocol connections and typed results
 
-[Quick start](../README.md) · [Read query results](#read-query-results) · [Package entry points](#package-entry-points) · [Scope a pool and its leases](#scope-a-pool-and-its-leases) · [Reuse a pool after a query error](#reuse-a-pool-after-a-query-error)
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md)
+
+[Read query results](#read-query-results) · [Package entry points](#package-entry-points) · [Scope a pool and its leases](#scope-a-pool-and-its-leases) · [Reuse a pool after a query error](#reuse-a-pool-after-a-query-error)
 
 ## Read query results
 

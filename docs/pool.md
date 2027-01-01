@@ -1,5 +1,7 @@
 # Connection pools
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md)
+
 `MySqlProtocolPool` manages reusable client connections. Use `pool.query()` for
 one operation, or lease a connection when several operations must share the
 same session.
@@ -76,7 +78,7 @@ try {
 }
 ```
 
-Call `connection.release(error)` to close a connection instead of returning it.
+Call `connection.release(error)` to close the connection and remove it from the pool.
 `withConnection()` handles release automatically. When its callback throws, the pool
 rolls back any open transaction. It reuses healthy, idle connections and closes
 those with connection errors or calls still in progress.

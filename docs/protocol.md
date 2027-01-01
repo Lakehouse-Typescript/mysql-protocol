@@ -1,5 +1,7 @@
 # Protocol, wire, and authentication utilities
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md)
+
 Applications can use the high-level client and server APIs without building
 packets themselves. The package also exports lower-level codecs for tools,
 proxies, protocol adapters, and test fixtures.

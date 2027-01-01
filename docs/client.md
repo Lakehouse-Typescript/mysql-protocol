@@ -1,5 +1,7 @@
 # Client connections and queries
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md)
+
 `MySqlProtocolClient` opens one connection to a MySQL-compatible server. A
 client sends one command at a time and keeps the server session state between
 commands.

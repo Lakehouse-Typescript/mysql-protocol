@@ -1,5 +1,7 @@
 # Binary log replication
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md)
+
 `MySqlProtocolClient` can request binary log events by file position or GTID
 set. The returned stream is an async iterator of decoded events.
 

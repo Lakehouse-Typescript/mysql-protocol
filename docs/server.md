@@ -1,5 +1,9 @@
 # Building a protocol server
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md)
+
+[Start a server](#start-a-server) · [Return query results](#return-query-results) · [Serve a Trino or DuckDB result](#serve-a-trino-or-duckdb-result) · [Return a query error](#return-a-query-error) · [Describe prepared statements](#describe-prepared-statements) · [Configure the session and transport](#configure-the-session-and-transport) · [Optional protocol features](#optional-protocol-features)
+
 `createMySqlProtocolServer()` accepts MySQL classic protocol connections and
 passes SQL work to your application. Your `execute` callback can connect the
 protocol layer to a query engine, a service, or another data source.
