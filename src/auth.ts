@@ -1,6 +1,7 @@
 import {
   constants,
   createHash,
+  createPrivateKey,
   createPublicKey,
   privateDecrypt,
   publicEncrypt,
@@ -113,8 +114,8 @@ function decryptSha2PasswordBytes(
   privateKey: string | Buffer | KeyObject,
   plugin: 'caching_sha2_password' | 'sha256_password',
 ): Buffer {
-  const key = typeof privateKey === 'object' && !Buffer.isBuffer(privateKey)
-    ? privateKey
+  const key = typeof privateKey === 'string' || Buffer.isBuffer(privateKey)
+    ? createPrivateKey(privateKey)
     : privateKey;
   const obscured = privateDecrypt({ key, padding: constants.RSA_PKCS1_OAEP_PADDING }, encryptedPassword);
   const clearText = xorBuffers(obscured, challenge);
