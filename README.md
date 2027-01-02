@@ -1,4 +1,4 @@
-# MySQL Protocol
+# MySQL Protocol - Build MySQL clients and servers in TypeScript
 
 Use the MySQL wire protocol from either end of a connection. The Node.js client runs queries, pools connections and streams binary log changes. The server API lets MySQL clients query your own database engine.
 
